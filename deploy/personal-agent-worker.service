@@ -1,0 +1,15 @@
+[Unit]
+Description=Personal browser agent background worker
+
+[Service]
+Type=simple
+ExecStart=%h/personal-agent/.venv/bin/python -m src.cli worker
+WorkingDirectory=%h/personal-agent
+EnvironmentFile=%h/personal-agent/.env
+Restart=on-failure
+RestartSec=10
+# On stop, signal only the worker so it can finish the current step with the browser still alive.
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

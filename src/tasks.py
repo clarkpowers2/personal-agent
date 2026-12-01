@@ -5,6 +5,15 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Statuses used by the queue/worker. "running" is also set by `run`, which may in
+# addition record max_steps, stopped, error or interrupted.
+QUEUED = "queued"
+RUNNING = "running"
+DONE = "done"
+FAILED = "failed"
+REFUSED = "refused"
+NEEDS_APPROVAL = "needs_approval"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,14 +38,33 @@ class TaskStore:
         c.row_factory = sqlite3.Row
         return c
 
-    def create(self, prompt: str) -> int:
+    def create(self, prompt: str, status: str = RUNNING) -> int:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._conn() as c:
             cur = c.execute(
-                "INSERT INTO tasks (created_at, status, prompt, result) VALUES (?, 'running', ?, NULL)",
-                (now, prompt),
+                "INSERT INTO tasks (created_at, status, prompt, result) VALUES (?, ?, ?, NULL)",
+                (now, status, prompt),
             )
             return cur.lastrowid
+
+    def claim_next_task(self):
+        """Atomically move the oldest queued task to "running" and return it, or None."""
+        c = self._conn()
+        try:
+            c.isolation_level = None  # explicit transaction control
+            # IMMEDIATE takes the write lock before the SELECT, so two workers
+            # can never pick the same row.
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(
+                "SELECT id FROM tasks WHERE status=? ORDER BY id LIMIT 1", (QUEUED,)
+            ).fetchone()
+            if row is not None:
+                c.execute("UPDATE tasks SET status=? WHERE id=?", (RUNNING, row["id"]))
+                row = c.execute("SELECT * FROM tasks WHERE id=?", (row["id"],)).fetchone()
+            c.execute("COMMIT")
+            return row
+        finally:
+            c.close()  # closing rolls back anything left uncommitted
 
     def finish(self, task_id: int, status: str, result: str | None) -> None:
         with self._conn() as c:

@@ -2,7 +2,7 @@
 
 A small agent that drives a **headless system Chromium** through Anthropic's computer-use tool.
 You give it a task in plain English; it navigates, looks at screenshots, clicks/types, and
-reports back. Risky actions need your explicit terminal approval (default: deny).
+reports back. With `run`, risky actions need your explicit terminal approval (default: deny).
 
 ## Requirements
 - Debian/Crostini with Chromium at `/usr/bin/chromium` (system Chromium; do **not** run `playwright install`)
@@ -39,6 +39,42 @@ python -m src.cli show 1
 Outputs: step screenshots in `workspace/tasks/<id>/step-NNN.png` (`step-000` is the starting
 screen), a per-step log in `logs/<id>.jsonl`, and task rows in `workspace/tasks.db`.
 
+## Queue and background worker
+```bash
+python -m src.cli submit "Open https://example.com and report the main heading"   # prints the id
+python -m src.cli worker                                                          # runs until stopped
+```
+`submit` only queues the task. `worker` claims queued tasks oldest first, one at a time, and
+checks again every 5 seconds when the queue is empty.
+
+| Status | Meaning |
+|---|---|
+| `queued` | Waiting for a worker. |
+| `running` | Claimed by a worker (or started by `run`). |
+| `done` | Finished; the result holds the answer. |
+| `failed` | API or runtime error, `MAX_STEPS` reached, or `interrupted`. The result gives the reason. |
+| `refused` | The model refused the task. |
+| `needs_approval` | An action needed approval. It was denied, the task stopped, and the result names the action. |
+
+**No approvals in worker mode.** There is nobody to ask, so every approval (see below) is denied
+and that task stops. To do it with a prompt, use `run`.
+
+**Stopping.** On Ctrl+C or SIGTERM the worker finishes the current step, marks the task `failed`
+with reason `interrupted`, and exits 0. If that step was the one that completed the task, it is
+saved as `done`. A worker that is killed outright (SIGKILL, power loss, or systemd's stop timeout)
+leaves its task `running`; it is not picked up again.
+
+### Run the worker as a systemd user service
+The unit expects the project at `~/personal-agent` with its `.venv` and `.env`.
+```bash
+cp deploy/personal-agent-worker.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now personal-agent-worker.service
+```
+If `~/.config/systemd/user/` does not exist yet, create it first with `mkdir -p`.
+Logs: `journalctl --user -u personal-agent-worker.service -f`.
+Stop: `systemctl --user stop personal-agent-worker.service`.
+
 ## Approvals (default DENY - only `y`/`yes` allows)
 You are prompted before the agent:
 1. types into a `type=password` field,
@@ -61,4 +97,4 @@ Browser tests launch real headless Chromium (about 30s per launch on this machin
 needs internet access to example.com.
 
 ## Scope
-v1 only: no desktop (xdotool) control, scheduling, background service, remote access, or multi-agent.
+No desktop (xdotool) control, scheduling, remote access, or multi-agent.

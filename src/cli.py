@@ -1,11 +1,11 @@
-"""CLI: run "<task>", list, show <id>."""
+"""CLI: run "<task>", submit "<task>", worker, list, show <id>."""
 from __future__ import annotations
 
 import argparse
 import sys
 
 from .config import ConfigError, load_config, mask_key
-from .tasks import TaskStore
+from .tasks import QUEUED, TaskStore
 
 
 def cmd_run(args) -> int:
@@ -38,6 +38,23 @@ def cmd_run(args) -> int:
     return 0 if result.status == "done" else 1
 
 
+def cmd_submit(args) -> int:
+    store = TaskStore(load_config(require_key=False).workspace_dir)
+    print(store.create(args.task, status=QUEUED))
+    return 0
+
+
+def cmd_worker(args) -> int:
+    try:
+        cfg = load_config()
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
+    from .worker import run_worker
+
+    return run_worker(cfg)
+
+
 def cmd_list(args) -> int:
     store = TaskStore(load_config(require_key=False).workspace_dir)
     rows = store.list()
@@ -67,6 +84,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m src.cli")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a task"); r.add_argument("task"); r.set_defaults(fn=cmd_run)
+    q = sub.add_parser("submit", help="queue a task"); q.add_argument("task"); q.set_defaults(fn=cmd_submit)
+    w = sub.add_parser("worker", help="run queued tasks until stopped"); w.set_defaults(fn=cmd_worker)
     l = sub.add_parser("list", help="list tasks"); l.set_defaults(fn=cmd_list)
     s = sub.add_parser("show", help="show a task"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
     args = p.parse_args(argv)
