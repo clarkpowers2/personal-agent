@@ -1,6 +1,7 @@
 """Configuration. This is the only module that reads environment variables."""
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,12 @@ class Config:
     desktop_apps: tuple = ("mousepad",)
     display: str = ":99"
     desktop_enabled: bool = False
+    desktop_run_as: str = "agentdesk"
+    project_root: Path = PROJECT_ROOT
+    env_file: Path = PROJECT_ROOT / ".env"
+    connectors_file: Path = PROJECT_ROOT / "connectors.toml"
+    skills_dir: Path = PROJECT_ROOT / "skills"
+    secrets: tuple = ()  # connector credential values, only so redact() can hide them
 
     def __repr__(self) -> str:  # never leak the key through repr/logging
         return (
@@ -42,9 +49,14 @@ class Config:
         )
 
     def redact(self, text: str) -> str:
-        """Replace any occurrence of the real key in text with its masked form."""
-        if self.api_key and self.api_key in text:
-            return text.replace(self.api_key, mask_key(self.api_key))
+        """Replace the API key and any connector credential in text with a masked form."""
+        masks = {value: "****" for value in self.secrets if value}
+        if self.api_key:
+            masks[self.api_key] = mask_key(self.api_key)
+        for value in sorted(masks, key=len, reverse=True):
+            # also as it appears inside a JSON log line
+            for form in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
+                text = text.replace(form, masks[value])
         return text
 
 
@@ -118,7 +130,9 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
 
     domains = os.environ.get("ALLOWED_DOMAINS", "").strip() or "example.com"
     apps = os.environ.get("DESKTOP_APPS", "").strip() or "mousepad"
+    run_as = (from_file.get("DESKTOP_RUN_AS") or "").strip() or "agentdesk"
     return Config(
+        env_file=Path(env_path),
         api_key=key,
         model=os.environ.get("ANTHROPIC_MODEL", "").strip() or "claude-sonnet-5-5",
         max_steps=max_steps,
@@ -129,4 +143,5 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
         desktop_apps=tuple(a.strip() for a in apps.split(",") if a.strip()),
         display=display,
         desktop_enabled=desktop_enabled,
+        desktop_run_as=run_as,
     )

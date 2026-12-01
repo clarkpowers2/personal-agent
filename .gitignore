@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+connectors.toml
 .venv/
 workspace/
 logs/

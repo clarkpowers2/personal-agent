@@ -31,6 +31,7 @@ cp .env.example .env      # then edit .env and set ANTHROPIC_API_KEY
 | `CHROMIUM_PATH` | `/usr/bin/chromium` | Browser binary. |
 | `DESKTOP_APPS` | `mousepad` | Comma list of apps the desktop target may launch. |
 | `DESKTOP_ENABLED` | `false` | `true` or `false`; the desktop target works only when `true` (`.env` only). |
+| `DESKTOP_RUN_AS` | `agentdesk` | Linux user that launched desktop apps run as (`.env` only). |
 | `DISPLAY` | `:99` | Virtual display for the desktop target (`.env` only). |
 
 ## Usage
@@ -82,10 +83,9 @@ Stop: `systemctl --user stop personal-agent-worker.service`.
 Tasks can also drive a Linux desktop on a virtual X display (`:99`, 1280x800). The default
 target is still the browser.
 
-**The desktop is off by default (`DESKTOP_ENABLED=false`)** because desktop apps run as your
-user and can open `.env`, putting the API key in a screenshot sent to the model. Set it to
-`true` only after apps run as a separate desktop user, which is not built yet. While it is
-off, a `--target desktop` task is saved as `failed` with the result `desktop disabled`, and
+**The desktop is off by default (`DESKTOP_ENABLED=false`).** Set it to `true` only after the
+separate desktop user below exists, so that desktop apps cannot open `.env` and put the API
+key in a screenshot sent to the model. While it is off, a `--target desktop` task is saved as `failed` with the result `desktop disabled`, and
 no app or browser is started. The value is read from `.env` only, must be `true` or `false`,
 and takes effect for the worker after a restart.
 
@@ -112,22 +112,86 @@ python -m src.cli submit --target desktop "Open a text editor and type hello"
 python -m src.cli run --target desktop "Open a text editor and write a haiku"
 ```
 
-**App allowlist.** `DESKTOP_APPS` (default `mousepad`) lists the program names the agent
-can start with its `launch` tool. Launching anything else needs approval, which the worker
-denies. The launcher itself never starts an app outside the list, so approving at a `run`
-prompt does not start it either: add it to `DESKTOP_APPS`. App output goes to
-`logs/apps/<app>.log`. Apps stay open after a task ends; stopping or restarting the worker
-service closes the ones the worker started.
+**App allowlist.** Only `mousepad` can be launched. `DESKTOP_APPS` (default `mousepad`) lists
+the program names the agent can ask for with its `launch` tool without approval; adding other
+names does not make them launchable. Launching anything else needs approval, which the worker
+denies. Asking for an app outside the list needs approval, and approving at a `run` prompt does not
+start it. App output goes to `logs/apps/mousepad.log`. The agent closes the apps it launched
+when the task ends or the worker stops, **discarding unsaved changes**. A worker that is killed
+outright cannot do this, and the app stays open.
 
 **Display.** `DISPLAY` is read from `.env` only (default `:99`), never from your shell, so the
 agent does not act on your own screen.
 
 Terminal emulators are not supported because they give shell access.
 
-> **Warning: the allowlist is not a sandbox.** Only `xterm` is blocked by name, so do not add
-> another terminal to `DESKTOP_APPS`. Apps run as your user: the file dialog in `mousepad` can
-> open any file you can read (`.env` too). The openbox config above removes the desktop menu,
-> but keeps the default keyboard shortcuts, some of which run programs without approval.
+> **Warning: this is not a full sandbox.** `mousepad` can open any file that the desktop user
+> can read, including world-readable files. The openbox config above removes the desktop menu,
+> but openbox runs as you and keeps its default keyboard shortcuts, some of which run programs
+> without approval.
+
+## Desktop apps run as a separate user
+Apps the agent launches run as the Linux user `agentdesk` (`DESKTOP_RUN_AS`), not as you. An
+app running as you could open your files, including `.env` with the API key. `agentdesk` has
+no admin rights and cannot enter your home directory. Screenshots, clicks and typing still run
+as you on display `:99`.
+
+Create the user and the sudo rule once:
+```bash
+sudo adduser --disabled-password --gecos "" agentdesk
+sudo chmod 700 /home/architeknadvocacy
+sudo visudo -f /etc/sudoers.d/personal-agent-desktop
+```
+In the editor, add this line (replace `architeknadvocacy` if your user name differs):
+```
+architeknadvocacy ALL=(agentdesk) NOPASSWD:SETENV: /usr/bin/mousepad
+```
+The rule lets you start that one program as `agentdesk` without a password, which the worker
+needs because nobody is there to type one. It does not limit any other sudo rights your
+account has; check with `sudo -l`.
+
+## Connectors
+Connectors give a task extra tools through [MCP](https://modelcontextprotocol.io) servers.
+None is enabled by default.
+
+```bash
+pip install -r requirements.txt
+cp connectors.example.toml connectors.toml    # git-ignored
+python -m src.cli connectors list             # reads the file only
+python -m src.cli connectors test example     # starts it, lists tools, stops it
+python -m src.cli submit --connector example "Use the example connector to read the note"
+```
+To try the example, set `enabled = true` for it and add `EXAMPLE_CONNECTOR_TOKEN=anything`
+to `.env`. It is a local fake that touches nothing outside this project.
+
+Each `[[connector]]` entry has:
+
+| Field | Meaning |
+|---|---|
+| `name` | a-z, 0-9, `-`, `_` |
+| `transport` | `stdio` (a local program) or `http` (a streamable HTTP URL) |
+| `command` / `url` | the program for `stdio`, the address for `http` |
+| `args` | list of program arguments (`stdio`) |
+| `env` | **names** of the `.env` variables the program needs, never values (`stdio`) |
+| `permission` | `read` or `read_write` |
+| `enabled` | defaults to `false` |
+
+- A task only gets the connectors named with `--connector`. If one is disabled or missing,
+  the task fails with `connector <name> is not enabled` before the model is called.
+- A tool counts as **read** only if the server marks it `readOnlyHint: true`. Everything else
+  is **write**. A `read` connector never offers write tools. On a `read_write` connector each
+  write call needs approval; the worker denies it and marks the task `needs_approval`.
+- Credentials are read from `.env` by name and masked in logs and results. Authentication for
+  `http` connectors is not supported yet.
+
+> **Only add connectors you trust.** A `stdio` connector is a program running as your user: it
+> can read your files, `.env` included. The read/write label is the server's own claim, and a
+> read tool can still send what the agent passes to it anywhere.
+
+## Skills
+Skills are instructions you write for the agent, one folder each in `skills/`. The agent sees
+their names and descriptions and loads the text when it needs it. It has no tool to create or
+change them. `python -m src.cli skills list` shows them; see `skills/README.md`.
 
 ## Approvals (default DENY - only `y`/`yes` allows)
 You are prompted before the agent:
@@ -141,6 +205,9 @@ Desktop target only:
    `bank`, `payment`, `checkout`, `terminal`, `xterm`, `console`, `shell`, `bash` or `sh`
    (matched anywhere in the title),
 5. launching an app that is not in `DESKTOP_APPS`, or `xterm`.
+
+Connectors:
+- every call to a write tool.
 
 A denied action is not performed; the model is told it was denied and the rest of its batch is skipped.
 Typed password text is never written to logs.

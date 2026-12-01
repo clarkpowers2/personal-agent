@@ -1,0 +1,12 @@
+# Copy to connectors.toml (git-ignored). Never put secret values here: list variable NAMES
+# in `env` and put the values in .env.
+
+# A fake connector for local testing. It touches nothing outside this project.
+[[connector]]
+name = "example"
+transport = "stdio"
+command = ".venv/bin/python"
+args = ["tests/fake_connector.py"]
+env = ["EXAMPLE_CONNECTOR_TOKEN"]
+permission = "read"
+enabled = false

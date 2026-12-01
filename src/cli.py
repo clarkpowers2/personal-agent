@@ -1,10 +1,13 @@
-"""CLI: run "<task>", submit "<task>", worker, list, show <id>."""
+"""CLI: run "<task>", submit "<task>", worker, list, show <id>, connectors, skills."""
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 
 from .config import ConfigError, load_config, mask_key
+from .connectors.registry import ConnectorError, credentials, load_registry
+from .skills import load_skills
 from .tasks import DESKTOP_DISABLED, FAILED, QUEUED, TaskStore
 
 
@@ -25,25 +28,42 @@ def cmd_run(args) -> int:
     from .loop import run_task
 
     print(f"model={cfg.model} api_key={mask_key(cfg.api_key)} max_steps={cfg.max_steps}", file=sys.stderr)
-    store = TaskStore(cfg.workspace_dir, default_target=args.target)
+    from .extensions import Extensions
+
+    store = TaskStore(cfg.workspace_dir, default_target=args.target,
+                      default_connectors=args.connector)
     approvals = Approvals(cfg.allowed_domains, desktop_apps=cfg.desktop_apps)
+    try:  # a missing or broken connector ends the task before any model call
+        extensions = Extensions.open(cfg, approvals, args.connector)
+    except ConnectorError as e:
+        task_id = store.create(args.task, status=FAILED)
+        store.finish(task_id, FAILED, str(e))
+        print(f"[task {task_id}] {FAILED}: {e}", file=sys.stderr)
+        return 1
+    cfg = extensions.cfg
     desktop = args.target == "desktop"
-    if desktop:
-        backend = Desktop(cfg)
-        tool = DesktopComputerTool(backend, approvals)
-    else:
-        backend = Browser(cfg.chromium_path, nav_guard=approvals.check_navigation)
-        tool = ComputerTool(backend, approvals)
+    backend = None
     try:
-        client = anthropic.Anthropic(api_key=cfg.api_key)
+        if desktop:
+            backend = Desktop(cfg)
+            tool = DesktopComputerTool(backend, approvals)
+        else:
+            backend = Browser(cfg.chromium_path, nav_guard=approvals.check_navigation)
+            tool = ComputerTool(backend, approvals)
+        client = extensions.wrap_client(anthropic.Anthropic(api_key=cfg.api_key))
         if desktop:
             client = DesktopClient(client, cfg.desktop_apps)
-        task_id, result = run_task(args.task, cfg, client, backend, tool, store)
+        task_id, result = run_task(args.task, cfg, client, backend,
+                                   extensions.wrap_tool(tool), store)
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     finally:
-        backend.close()
+        try:
+            if backend is not None:
+                backend.close()
+        finally:
+            extensions.close()
     print(result.text)
     print(f"\n[task {task_id}] status={result.status} steps={result.steps} "
           f"screenshots={store.task_dir(task_id)}", file=sys.stderr)
@@ -52,7 +72,7 @@ def cmd_run(args) -> int:
 
 def _record_desktop_disabled(store: TaskStore, prompt: str) -> None:
     """Save the task as already failed, so no worker can ever pick it up."""
-    task_id = store.create(prompt, status=FAILED, target="desktop")
+    task_id = store.create(prompt, status=FAILED, target="desktop", connectors=())
     store.finish(task_id, FAILED, DESKTOP_DISABLED)
     print(task_id)
     print(f"task {task_id} {FAILED}: {DESKTOP_DISABLED}", file=sys.stderr)
@@ -64,7 +84,8 @@ def cmd_submit(args) -> int:
     if args.target == "desktop" and not cfg.desktop_enabled:
         _record_desktop_disabled(store, args.task)
         return 1
-    print(store.create(args.task, status=QUEUED, target=args.target))
+    print(store.create(args.task, status=QUEUED, target=args.target,
+                       connectors=args.connector))
     return 0
 
 
@@ -104,6 +125,72 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_connectors_list(args) -> int:
+    """Reads connectors.toml only: starts nothing and uses no network."""
+    cfg = load_config(require_key=False)
+    try:
+        registry = load_registry(cfg.connectors_file)
+    except ConnectorError as e:
+        print(f"Connector config error: {e}", file=sys.stderr)
+        return 2
+    if not registry:
+        print(f"No connectors configured in {cfg.connectors_file}")
+        return 0
+    print(f"{'name':<32}  {'enabled':<8}  permission")
+    for c in registry.values():
+        print(f"{c.name:<32}  {'enabled' if c.enabled else 'disabled':<8}  {c.permission}")
+    return 0
+
+
+def cmd_connectors_test(args) -> int:
+    """Start one enabled connector, list its tools, stop it. Calls no tool."""
+    from .connectors.client import Connection, describe_error
+    from anyio.from_thread import start_blocking_portal
+
+    cfg = load_config(require_key=False)
+    try:
+        connector = load_registry(cfg.connectors_file).get(args.name)
+        if connector is None or not connector.enabled:
+            raise ConnectorError(f"connector {args.name} is not enabled")
+        env = credentials(connector, cfg.env_file)
+    except ConnectorError as e:
+        print(e, file=sys.stderr)
+        return 1
+    cfg = dataclasses.replace(cfg, secrets=tuple(env.values()))
+    try:
+        with start_blocking_portal() as portal:
+            connection = Connection(portal, connector, env, cfg.project_root)
+            try:
+                tools = connection.list_tools()
+            finally:
+                connection.close()
+    except Exception as e:
+        print(cfg.redact(f"connector {args.name} failed: {describe_error(e)}"), file=sys.stderr)
+        return 1
+    print(f"connector {connector.name} (permission {connector.permission}): {len(tools)} tool(s)")
+    for t in tools:
+        hidden = t.write and connector.permission != "read_write"
+        note = "  (not exposed to the agent: connector is read-only)" if hidden else ""
+        print(cfg.redact(f"  {t.name:<32}  {'write' if t.write else 'read'}{note}"))
+    return 0
+
+
+def cmd_skills_list(args) -> int:
+    skills, problems = load_skills(load_config(require_key=False).skills_dir)
+    for problem in problems:
+        print(f"Skipped {problem}", file=sys.stderr)
+    if not skills:
+        print("No skills.")
+    for s in skills.values():
+        print(f"{s.name:<32}  {s.description}")
+    return 0
+
+
+def _add_connector(parser) -> None:
+    parser.add_argument("--connector", action="append", default=[], metavar="NAME",
+                        help="a connector the task needs (repeat for several)")
+
+
 def _add_target(parser) -> None:
     parser.add_argument("--target", choices=("browser", "desktop"), default="browser",
                         help="what the task controls (default: browser)")
@@ -114,11 +201,20 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a task"); r.add_argument("task"); r.set_defaults(fn=cmd_run)
     _add_target(r)
+    _add_connector(r)
     q = sub.add_parser("submit", help="queue a task"); q.add_argument("task"); q.set_defaults(fn=cmd_submit)
     _add_target(q)
+    _add_connector(q)
     w = sub.add_parser("worker", help="run queued tasks until stopped"); w.set_defaults(fn=cmd_worker)
     l = sub.add_parser("list", help="list tasks"); l.set_defaults(fn=cmd_list)
     s = sub.add_parser("show", help="show a task"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
+    cs = sub.add_parser("connectors", help="inspect connectors").add_subparsers(
+        dest="action", required=True)
+    cs.add_parser("list", help="list connectors").set_defaults(fn=cmd_connectors_list)
+    t = cs.add_parser("test", help="list one connector's tools")
+    t.add_argument("name"); t.set_defaults(fn=cmd_connectors_test)
+    cs = sub.add_parser("skills", help="inspect skills").add_subparsers(dest="action", required=True)
+    cs.add_parser("list", help="list skills").set_defaults(fn=cmd_skills_list)
     args = p.parse_args(argv)
     try:
         return args.fn(args)

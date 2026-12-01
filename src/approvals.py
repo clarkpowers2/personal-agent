@@ -100,3 +100,8 @@ class Approvals:
         if app in self.desktop_apps:
             return True
         return self.confirm(f"Launch an app not in DESKTOP_APPS: {app[:80]!r}")
+
+    # --- connector gate -------------------------------------------------------
+    def check_connector_write(self, tool: str, arguments: str) -> bool:
+        """Every write call asks again; nothing is remembered."""
+        return self.confirm(f"Connector write tool {tool} with arguments {arguments}")

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import functools
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,11 @@ _KEY_ALIASES = {
     "home": "Home", "end": "End", "cmd": "super", "win": "super", "meta": "super",
 }
 TYPE_DELAY_MS = 50
+# The only app that can be launched. It runs as the separate desktop user, and the sudoers
+# rule names this exact path.
+LAUNCHABLE_APP = "mousepad"
+LAUNCHABLE_PATH = "/usr/bin/mousepad"
+STOP_TIMEOUT = 10
 
 
 DISABLED_MESSAGE = ("Desktop control is disabled. Set DESKTOP_ENABLED=true in .env only after "
@@ -54,6 +61,8 @@ class Desktop:
         self.enabled = cfg.desktop_enabled
         self.display = cfg.display
         self.apps = cfg.desktop_apps
+        self.run_as = cfg.desktop_run_as
+        self._launched: list[subprocess.Popen] = []
         self.app_log_dir = Path(cfg.log_dir) / "apps"
         self._last = (640, 400)
 
@@ -133,14 +142,37 @@ class Desktop:
             raise PermissionError(message)
         if app not in self.apps:
             raise PermissionError(f"{app!r} is not in DESKTOP_APPS")
+        if app != LAUNCHABLE_APP:
+            raise PermissionError(
+                f"{app!r} cannot be launched: only {LAUNCHABLE_APP} runs as the desktop user")
+        # Fixed argument list: nothing from the model reaches the command line.
+        command = ["sudo", "-n", "-u", self.run_as, "--preserve-env=DISPLAY", LAUNCHABLE_PATH]
         self.app_log_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.app_log_dir / f"{Path(app).name}.log", "ab") as log:
-            subprocess.Popen([app], env=desktop_env(self.display), stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        with open(self.app_log_dir / f"{LAUNCHABLE_APP}.log", "ab") as log:  # opened by us
+            self._launched.append(subprocess.Popen(
+                command, env=desktop_env(self.display), stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                cwd="/"))  # the desktop user cannot enter our directories
         self.wait(2)  # give the window time to appear
 
     def close(self) -> None:
-        """Apps are deliberately left running."""
+        """Stop every app this object launched."""
+        while self._launched:
+            self._stop(self._launched.pop())
+
+    def _stop(self, process: subprocess.Popen) -> None:
+        if process.poll() is not None:
+            return
+        try:
+            # SIGTERM only: sudo passes it on to the app. Killing sudo outright would
+            # leave the app running, because we cannot signal another user's process.
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=STOP_TIMEOUT)
+        except ProcessLookupError:
+            pass
+        except (PermissionError, subprocess.TimeoutExpired) as e:
+            print(f"[desktop] could not stop the app (process group {process.pid}): "
+                  f"{type(e).__name__}", file=sys.stderr, flush=True)
 
     # --- extra primitives used by the computer tool --------------------------
     @_requires_enabled

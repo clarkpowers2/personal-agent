@@ -7,6 +7,7 @@ tool handed to run_agent; the loop itself is unchanged.
 from __future__ import annotations
 
 import asyncio
+import json
 import signal
 import sys
 import time
@@ -16,7 +17,9 @@ from .approvals import Approvals
 from .browser import Browser
 from .computer_tool import ComputerTool, DesktopClient, DesktopComputerTool
 from .config import Config, mask_key
+from .connectors.registry import ConnectorError
 from .desktop import Desktop
+from .extensions import Extensions
 from .loop import RunResult, _append_log, run_agent
 from .tasks import DESKTOP_DISABLED, DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
 
@@ -108,13 +111,16 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
     task_id = task["id"]
     log_path = cfg.log_dir / f"{task_id}.jsonl"
     if task["target"] == "desktop" and not cfg.desktop_enabled:
-        _append_log(log_path, cfg,
-                    {"event": "worker_finish", "status": FAILED, "result": DESKTOP_DISABLED})
-        store.finish(task_id, FAILED, DESKTOP_DISABLED)
-        return FAILED
+        return _fail_before_start(task_id, cfg, store, log_path, DESKTOP_DISABLED)
     approvals = DenyApprovals(cfg.allowed_domains, cfg.desktop_apps)
+    try:  # a missing or broken connector ends the task before any model call
+        extensions = Extensions.open(cfg, approvals, json.loads(task["connectors"]))
+    except ConnectorError as e:
+        return _fail_before_start(task_id, cfg, store, log_path, str(e))
+    cfg = extensions.cfg
     backend = result = error = None
     try:
+        client = extensions.wrap_client(client)
         if task["target"] == "desktop":
             backend = desktop_factory(cfg, approvals)
             tool = DesktopComputerTool(backend, approvals)
@@ -127,7 +133,7 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
             raise ValueError(f"unknown target {task['target']!r}")
         result = run_agent(
             client=_GuardedClient(task_client, approvals, stop), cfg=cfg, browser=backend,
-            tool=_GuardedTool(tool, approvals),
+            tool=_GuardedTool(extensions.wrap_tool(tool), approvals),
             prompt=task["prompt"], step_dir=store.task_dir(task_id), log_path=log_path,
         )
     except StopTask:
@@ -135,14 +141,24 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
     finally:
-        if backend is not None:
-            backend.close()
+        try:
+            if backend is not None:
+                backend.close()
+        finally:
+            extensions.close()
 
     status, text = _outcome(approvals, stop, result, error)
     text = cfg.redact(text)
     _append_log(log_path, cfg, {"event": "worker_finish", "status": status, "result": text})
     store.finish(task_id, status, text)
     return status
+
+
+def _fail_before_start(task_id: int, cfg: Config, store: TaskStore, log_path, reason: str) -> str:
+    # `reason` is a fixed text or a ConnectorError, which never holds a credential.
+    _append_log(log_path, cfg, {"event": "worker_finish", "status": FAILED, "result": reason})
+    store.finish(task_id, FAILED, reason)
+    return FAILED
 
 
 def _outcome(approvals: DenyApprovals, stop: StopFlag, result: RunResult | None,

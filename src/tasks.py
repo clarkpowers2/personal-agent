@@ -1,6 +1,7 @@
 """SQLite task store at <workspace>/tasks.db."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,44 +25,56 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL,
     prompt TEXT NOT NULL,
     result TEXT,
-    target TEXT NOT NULL DEFAULT 'browser'
+    target TEXT NOT NULL DEFAULT 'browser',
+    connectors TEXT NOT NULL DEFAULT '[]'
 )
 """
+# Columns added since the first release: name -> definition.
+ADDED_COLUMNS = {
+    "target": "TEXT NOT NULL DEFAULT 'browser'",
+    "connectors": "TEXT NOT NULL DEFAULT '[]'",
+}
 
 
 class TaskStore:
-    def __init__(self, workspace_dir: Path, default_target: str = "browser"):
+    def __init__(self, workspace_dir: Path, default_target: str = "browser",
+                 default_connectors=()):
         self.default_target = default_target
+        self.default_connectors = tuple(default_connectors)
         self.workspace = Path(workspace_dir)
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.path = self.workspace / "tasks.db"
         with self._conn() as c:
             c.execute(SCHEMA)
-        self._add_target_column()
+        self._add_missing_columns()
 
     def _conn(self):
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
         return c
 
-    def _add_target_column(self) -> None:
-        """Upgrade a database created before tasks had a target."""
+    def _add_missing_columns(self) -> None:
+        """Upgrade a database created by an earlier version."""
         with self._conn() as c:
-            if any(r["name"] == "target" for r in c.execute("PRAGMA table_info(tasks)")):
-                return
-            try:
-                c.execute("ALTER TABLE tasks ADD COLUMN target TEXT NOT NULL DEFAULT 'browser'")
-            except sqlite3.OperationalError as e:
-                if "duplicate column" not in str(e):  # another process added it first
-                    raise
+            present = {r["name"] for r in c.execute("PRAGMA table_info(tasks)")}
+            for name, definition in ADDED_COLUMNS.items():
+                if name in present:
+                    continue
+                try:
+                    c.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):  # another process added it first
+                        raise
 
-    def create(self, prompt: str, status: str = RUNNING, target: str | None = None) -> int:
+    def create(self, prompt: str, status: str = RUNNING, target: str | None = None,
+               connectors=None) -> int:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._conn() as c:
             cur = c.execute(
-                "INSERT INTO tasks (created_at, status, prompt, result, target) "
-                "VALUES (?, ?, ?, NULL, ?)",
-                (now, status, prompt, target or self.default_target),
+                "INSERT INTO tasks (created_at, status, prompt, result, target, connectors) "
+                "VALUES (?, ?, ?, NULL, ?, ?)",
+                (now, status, prompt, target or self.default_target,
+                 json.dumps(list(self.default_connectors if connectors is None else connectors))),
             )
             return cur.lastrowid
 

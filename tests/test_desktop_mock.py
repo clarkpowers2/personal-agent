@@ -14,6 +14,7 @@ from src.tasks import TaskStore
 from src.worker import StopFlag, work
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
+LAUNCH = ["sudo", "-n", "-u", "agentdesk", "--preserve-env=DISPLAY", "/usr/bin/mousepad"]
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def calls(monkeypatch):
 
     def popen(args, **kw):
         seen.append((args, kw))
+        return SimpleNamespace(pid=999999, poll=lambda: 0)  # already exited
 
     monkeypatch.setattr(desktop_module.subprocess, "run", run)
     monkeypatch.setattr(desktop_module.subprocess, "Popen", popen)
@@ -84,7 +86,7 @@ def test_no_active_window_gives_empty_title(monkeypatch, desktop):
 def test_launch_allowed_app_detached_with_log(calls, desktop, tmp_path):
     desktop.launch("mousepad")
     ((args, kw),) = calls
-    assert args == ["mousepad"] and kw["start_new_session"] is True and "shell" not in kw
+    assert args == LAUNCH and kw["start_new_session"] is True and "shell" not in kw
     assert (tmp_path / "logs" / "apps" / "mousepad.log").exists()
 
 
@@ -166,4 +168,4 @@ def test_worker_runs_desktop_task_with_launch(calls, tmp_path):
     results = [b for b in requests[1]["messages"][2]["content"] if b["type"] == "tool_result"]
     assert "toolset_name" not in results[0]
     assert results[1]["toolset_name"] == "computer"
-    assert ["mousepad"] in argv(calls)
+    assert LAUNCH in argv(calls)
