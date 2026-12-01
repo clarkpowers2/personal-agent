@@ -1,0 +1,68 @@
+"""Human approval gates. Default answer is DENY."""
+from __future__ import annotations
+
+import re
+import sys
+from typing import Callable
+from urllib.parse import urlparse
+
+PAYMENT_RE = re.compile(
+    r"credit[\s_-]*card|debit[\s_-]*card|card[\s_-]*number|cc[\s_-]*num|cvv|cvc|"
+    r"security[\s_-]*code|expir(?:y|ation)|\biban\b|payment|\bpay[\s_-]*now\b|"
+    r"billing|check[\s_-]*out|place[\s_-]*order|purchase|buy[\s_-]*now",
+    re.IGNORECASE,
+)
+
+
+def has_payment_words(text: str | None) -> bool:
+    return bool(text and PAYMENT_RE.search(text))
+
+
+def _default_ask(question: str) -> str:
+    return input(question)
+
+
+class Approvals:
+    def __init__(self, allowed_domains=(), ask: Callable[[str], str] | None = None):
+        self.allowed = tuple(d.lower().lstrip(".") for d in allowed_domains)
+        self._ask = ask or _default_ask
+        self._session_approved: set[str] = set()
+
+    def confirm(self, reason: str) -> bool:
+        """Ask y/N on the terminal. Anything but y/yes (including EOF) denies."""
+        print(f"\n[APPROVAL REQUIRED] {reason}", file=sys.stderr)
+        try:
+            answer = self._ask("Allow? [y/N]: ")
+        except (EOFError, KeyboardInterrupt):
+            print("(no input - denied)", file=sys.stderr)
+            return False
+        return answer.strip().lower() in ("y", "yes")
+
+    # --- domain allowlist -------------------------------------------------
+    def _host_ok(self, host: str) -> bool:
+        host = host.lower()
+        pool = self.allowed + tuple(self._session_approved)
+        return any(host == d or host.endswith("." + d) for d in pool)
+
+    def check_navigation(self, url: str) -> bool:
+        if url == "about:blank":
+            return True
+        host = urlparse(url).hostname or ""
+        if host and self._host_ok(host):
+            return True
+        label = host or url[:80]
+        if self.confirm(f"Navigate to a domain not in the allowlist: {label}"):
+            if host:
+                self._session_approved.add(host.lower())
+            return True
+        return False
+
+    # --- field / form gates -----------------------------------------------
+    def check_password_typing(self) -> bool:
+        return self.confirm("About to type into a PASSWORD field.")
+
+    def check_payment_submit(self, form_summary: str) -> bool:
+        return self.confirm(
+            "About to submit a form that appears to involve payment: "
+            + form_summary[:160].replace("\n", " ")
+        )

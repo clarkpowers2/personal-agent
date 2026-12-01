@@ -1,0 +1,4 @@
+anthropic
+playwright
+python-dotenv
+pytest
