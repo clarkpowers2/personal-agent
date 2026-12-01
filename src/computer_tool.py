@@ -1,4 +1,4 @@
-"""Maps Anthropic computer-use tool calls onto browser.py.
+"""Maps Anthropic computer-use tool calls onto browser.py (default) or desktop.py.
 
 Tool type verified against the current docs
 (platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool):
@@ -14,8 +14,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .approvals import Approvals, has_payment_words
+from .approvals import Approvals, has_payment_words, is_sensitive_title
 from .browser import Browser
+from .desktop import Desktop
 
 TOOLSET_NAME = "computer"
 TOOLSET = {"type": "computer_toolset_20260801"}
@@ -30,6 +31,26 @@ NAVIGATE_TOOL = {
     },
 }
 TOOLS = [TOOLSET, NAVIGATE_TOOL]
+
+LAUNCH_TOOL = {
+    "name": "launch",
+    "description": "Start a desktop application by its program name, without arguments.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"app": {"type": "string", "description": "Program name, e.g. xterm"}},
+        "required": ["app"],
+    },
+}
+DESKTOP_TOOLS = [TOOLSET, LAUNCH_TOOL]
+DESKTOP_SYSTEM_PROMPT = (
+    "You control a Linux desktop on a 1280x800 virtual display through the computer tools. "
+    "To start an application use the `launch` tool with its program name; a terminal is "
+    "xterm. Apps you may start without approval: {apps}. If asked for another app, call "
+    "`launch` with that name anyway and let the approval system decide. "
+    "Take a screenshot to see the screen. Do not enter passwords or payment details unless "
+    "the task explicitly requires it; some actions need human approval and may be denied. "
+    "When finished, reply with a concise plain-text answer."
+)
 
 SCROLL_PX = 100  # pixels per scroll "click"
 
@@ -174,3 +195,128 @@ class ComputerTool:
 
     def _do_wait(self, inp, out):
         self.b.wait(float(inp.get("duration", 1)))
+
+
+class DesktopComputerTool(ComputerTool):
+    """The same computer-use actions, performed on the virtual desktop."""
+
+    def __init__(self, desktop: Desktop, approvals: Approvals):
+        self.d = desktop
+        self.a = approvals
+
+    # --- helpers -------------------------------------------------------
+    def _click(self, inp, button="left", count=1) -> None:
+        x, y = self._xy(inp, self.d.cursor)
+        mods = [m for m in (inp.get("text") or "").split("+") if m]
+        self.d.click(x, y, button=button, count=count, modifiers=mods)
+
+    def _gate_keyboard(self, out, logged: str | None = None) -> Outcome | None:
+        """Ask before any keyboard input goes to a sensitive window."""
+        title = self.d.active_window_title()
+        if is_sensitive_title(title) and logged is not None:
+            out.logged_input = {**out.logged_input, "text": logged}
+        if not self.a.check_window_typing(title):
+            return self._denied("keyboard input to the sensitive window")
+        return None
+
+    # --- members that differ from the browser ----------------------------
+    def _do_navigate(self, inp, out):
+        return Outcome("Unknown tool: navigate", is_error=True)
+
+    def _do_launch(self, inp, out):
+        app = str(inp.get("app", "")).strip()
+        if not app:
+            return Outcome("launch requires an app", is_error=True)
+        if not self.a.check_launch(app):
+            return self._denied(f"launching {app}")
+        self.d.launch(app)
+        return Outcome(f"Launched {app}")
+
+    def _do_screenshot(self, inp, out):
+        return Outcome("Screenshot", image=self.d.screenshot())
+
+    def _do_zoom(self, inp, out):
+        r = inp["region"]
+        return Outcome("Zoomed", image=self.d.zoom(*[int(v) for v in r]))
+
+    def _do_left_click_drag(self, inp, out):
+        sx, sy = self._xy({"coordinate": inp.get("start_coordinate")}, self.d.cursor)
+        ex, ey = self._xy(inp, self.d.cursor)
+        self.d.drag(sx, sy, ex, ey)
+
+    def _do_mouse_move(self, inp, out):
+        self.d.move(*self._xy(inp, self.d.cursor))
+
+    def _do_left_mouse_down(self, inp, out):
+        self.d.mouse_down()
+
+    def _do_left_mouse_up(self, inp, out):
+        self.d.mouse_up()
+
+    def _do_cursor_position(self, inp, out):
+        x, y = self.d.cursor
+        return Outcome(f"X={x},Y={y}")
+
+    def _do_scroll(self, inp, out):
+        x, y = self._xy(inp, (640, 400))
+        amount = max(0, min(int(inp.get("scroll_amount", 3)), 100))  # wheel notches
+        dx, dy = {
+            "up": (0, -amount), "down": (0, amount),
+            "left": (-amount, 0), "right": (amount, 0),
+        }.get(inp.get("scroll_direction", "down"), (0, amount))
+        self.d.scroll(x, y, dx, dy)
+
+    def _do_type(self, inp, out):
+        text = inp.get("text", "")
+        denied = self._gate_keyboard(out, f"<{len(text)} chars, sensitive window>")
+        if denied:
+            return denied
+        self.d.type_text(text)
+
+    def _do_key(self, inp, out):
+        denied = self._gate_keyboard(out, "<key, sensitive window>")
+        if denied:
+            return denied
+        self.d.key(inp.get("text", ""), repeat=max(1, min(int(inp.get("repeat", 1)), 100)))
+
+    def _do_hold_key(self, inp, out):
+        denied = self._gate_keyboard(out, "<key, sensitive window>")
+        if denied:
+            return denied
+        self.d.hold_key(inp.get("text", ""), float(inp.get("duration", 1)))
+
+    def _do_wait(self, inp, out):
+        self.d.wait(float(inp.get("duration", 1)))
+
+
+class DesktopClient:
+    """Gives the unchanged agent loop the desktop tools and system prompt.
+
+    The loop is written for the browser, so each request is adjusted here: the tool
+    list and prompt are replaced, and `toolset_name` is removed from results of the
+    custom launch tool (only toolset members may carry it).
+    """
+
+    def __init__(self, client, desktop_apps=()):
+        self._client = client
+        self._system = DESKTOP_SYSTEM_PROMPT.format(apps=", ".join(desktop_apps) or "none")
+        self.messages = self
+
+    def create(self, **kwargs):
+        launch_ids = set()
+        messages = []
+        for message in kwargs["messages"]:
+            content = message["content"]
+            if message["role"] == "assistant":
+                launch_ids.update(
+                    b.id for b in content
+                    if getattr(b, "type", None) == "tool_use" and b.name == "launch")
+            else:
+                content = [
+                    {k: v for k, v in b.items() if k != "toolset_name"}
+                    if b.get("tool_use_id") in launch_ids else b
+                    for b in content
+                ]
+            messages.append({**message, "content": content})
+        kwargs.update(messages=messages, tools=DESKTOP_TOOLS, system=self._system)
+        return self._client.messages.create(**kwargs)

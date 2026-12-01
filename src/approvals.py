@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sys
+from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
 
@@ -14,6 +15,22 @@ PAYMENT_RE = re.compile(
 )
 
 
+# Terminal words match anywhere in the title, so "sh" also catches e.g. "Publish".
+SENSITIVE_TITLE_RE = re.compile(
+    r"password|bank|payment|checkout|terminal|xterm|console|shell|bash|sh", re.IGNORECASE)
+
+# Terminal emulators give shell access: never launched, even if listed in DESKTOP_APPS.
+BLOCKED_APPS = ("xterm",)
+
+
+def is_blocked_app(app: str) -> bool:
+    return Path(app).name in BLOCKED_APPS
+
+
+def is_sensitive_title(title: str | None) -> bool:
+    return bool(title and SENSITIVE_TITLE_RE.search(title))
+
+
 def has_payment_words(text: str | None) -> bool:
     return bool(text and PAYMENT_RE.search(text))
 
@@ -23,7 +40,9 @@ def _default_ask(question: str) -> str:
 
 
 class Approvals:
-    def __init__(self, allowed_domains=(), ask: Callable[[str], str] | None = None):
+    def __init__(self, allowed_domains=(), ask: Callable[[str], str] | None = None,
+                 desktop_apps=()):
+        self.desktop_apps = tuple(desktop_apps)
         self.allowed = tuple(d.lower().lstrip(".") for d in allowed_domains)
         self._ask = ask or _default_ask
         self._session_approved: set[str] = set()
@@ -66,3 +85,18 @@ class Approvals:
             "About to submit a form that appears to involve payment: "
             + form_summary[:160].replace("\n", " ")
         )
+
+    # --- desktop gates ------------------------------------------------------
+    def check_window_typing(self, title: str) -> bool:
+        if not is_sensitive_title(title):
+            return True
+        return self.confirm(
+            "About to type into a sensitive window: " + title[:160].replace("\n", " "))
+
+    def check_launch(self, app: str) -> bool:
+        if is_blocked_app(app):
+            return self.confirm(
+                f"Launch a blocked app (terminal emulators give shell access): {app[:80]!r}")
+        if app in self.desktop_apps:
+            return True
+        return self.confirm(f"Launch an app not in DESKTOP_APPS: {app[:80]!r}")

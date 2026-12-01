@@ -5,7 +5,7 @@ import argparse
 import sys
 
 from .config import ConfigError, load_config, mask_key
-from .tasks import QUEUED, TaskStore
+from .tasks import DESKTOP_DISABLED, FAILED, QUEUED, TaskStore
 
 
 def cmd_run(args) -> int:
@@ -14,33 +14,57 @@ def cmd_run(args) -> int:
     except ConfigError as e:
         print(f"Config error: {e}", file=sys.stderr)
         return 2
+    if args.target == "desktop" and not cfg.desktop_enabled:
+        _record_desktop_disabled(TaskStore(cfg.workspace_dir), args.task)
+        return 1
     import anthropic
     from .approvals import Approvals
     from .browser import Browser
-    from .computer_tool import ComputerTool
+    from .computer_tool import ComputerTool, DesktopClient, DesktopComputerTool
+    from .desktop import Desktop
     from .loop import run_task
 
     print(f"model={cfg.model} api_key={mask_key(cfg.api_key)} max_steps={cfg.max_steps}", file=sys.stderr)
-    store = TaskStore(cfg.workspace_dir)
-    approvals = Approvals(cfg.allowed_domains)
-    browser = Browser(cfg.chromium_path, nav_guard=approvals.check_navigation)
+    store = TaskStore(cfg.workspace_dir, default_target=args.target)
+    approvals = Approvals(cfg.allowed_domains, desktop_apps=cfg.desktop_apps)
+    desktop = args.target == "desktop"
+    if desktop:
+        backend = Desktop(cfg)
+        tool = DesktopComputerTool(backend, approvals)
+    else:
+        backend = Browser(cfg.chromium_path, nav_guard=approvals.check_navigation)
+        tool = ComputerTool(backend, approvals)
     try:
         client = anthropic.Anthropic(api_key=cfg.api_key)
-        task_id, result = run_task(args.task, cfg, client, browser, ComputerTool(browser, approvals), store)
+        if desktop:
+            client = DesktopClient(client, cfg.desktop_apps)
+        task_id, result = run_task(args.task, cfg, client, backend, tool, store)
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     finally:
-        browser.close()
+        backend.close()
     print(result.text)
     print(f"\n[task {task_id}] status={result.status} steps={result.steps} "
           f"screenshots={store.task_dir(task_id)}", file=sys.stderr)
     return 0 if result.status == "done" else 1
 
 
+def _record_desktop_disabled(store: TaskStore, prompt: str) -> None:
+    """Save the task as already failed, so no worker can ever pick it up."""
+    task_id = store.create(prompt, status=FAILED, target="desktop")
+    store.finish(task_id, FAILED, DESKTOP_DISABLED)
+    print(task_id)
+    print(f"task {task_id} {FAILED}: {DESKTOP_DISABLED}", file=sys.stderr)
+
+
 def cmd_submit(args) -> int:
-    store = TaskStore(load_config(require_key=False).workspace_dir)
-    print(store.create(args.task, status=QUEUED))
+    cfg = load_config(require_key=False)
+    store = TaskStore(cfg.workspace_dir)
+    if args.target == "desktop" and not cfg.desktop_enabled:
+        _record_desktop_disabled(store, args.task)
+        return 1
+    print(store.create(args.task, status=QUEUED, target=args.target))
     return 0
 
 
@@ -80,16 +104,27 @@ def cmd_show(args) -> int:
     return 0
 
 
+def _add_target(parser) -> None:
+    parser.add_argument("--target", choices=("browser", "desktop"), default="browser",
+                        help="what the task controls (default: browser)")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="python -m src.cli")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run a task"); r.add_argument("task"); r.set_defaults(fn=cmd_run)
+    _add_target(r)
     q = sub.add_parser("submit", help="queue a task"); q.add_argument("task"); q.set_defaults(fn=cmd_submit)
+    _add_target(q)
     w = sub.add_parser("worker", help="run queued tasks until stopped"); w.set_defaults(fn=cmd_worker)
     l = sub.add_parser("list", help="list tasks"); l.set_defaults(fn=cmd_list)
     s = sub.add_parser("show", help="show a task"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
     args = p.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

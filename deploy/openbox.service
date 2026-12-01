@@ -1,0 +1,17 @@
+[Unit]
+Description=Openbox window manager on display :99
+After=xvfb.service
+Requires=xvfb.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+# Programs started from the openbox menu must not reach the host's own screen.
+UnsetEnvironment=WAYLAND_DISPLAY WAYLAND_DISPLAY_LOW_DENSITY DISPLAY_LOW_DENSITY
+Environment=GDK_BACKEND=x11
+ExecStart=openbox
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

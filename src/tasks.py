@@ -14,36 +14,54 @@ FAILED = "failed"
 REFUSED = "refused"
 NEEDS_APPROVAL = "needs_approval"
 
+# Result of a failed desktop task while DESKTOP_ENABLED is false.
+DESKTOP_DISABLED = "desktop disabled"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
     status TEXT NOT NULL,
     prompt TEXT NOT NULL,
-    result TEXT
+    result TEXT,
+    target TEXT NOT NULL DEFAULT 'browser'
 )
 """
 
 
 class TaskStore:
-    def __init__(self, workspace_dir: Path):
+    def __init__(self, workspace_dir: Path, default_target: str = "browser"):
+        self.default_target = default_target
         self.workspace = Path(workspace_dir)
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.path = self.workspace / "tasks.db"
         with self._conn() as c:
             c.execute(SCHEMA)
+        self._add_target_column()
 
     def _conn(self):
         c = sqlite3.connect(self.path)
         c.row_factory = sqlite3.Row
         return c
 
-    def create(self, prompt: str, status: str = RUNNING) -> int:
+    def _add_target_column(self) -> None:
+        """Upgrade a database created before tasks had a target."""
+        with self._conn() as c:
+            if any(r["name"] == "target" for r in c.execute("PRAGMA table_info(tasks)")):
+                return
+            try:
+                c.execute("ALTER TABLE tasks ADD COLUMN target TEXT NOT NULL DEFAULT 'browser'")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another process added it first
+                    raise
+
+    def create(self, prompt: str, status: str = RUNNING, target: str | None = None) -> int:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._conn() as c:
             cur = c.execute(
-                "INSERT INTO tasks (created_at, status, prompt, result) VALUES (?, ?, ?, NULL)",
-                (now, status, prompt),
+                "INSERT INTO tasks (created_at, status, prompt, result, target) "
+                "VALUES (?, ?, ?, NULL, ?)",
+                (now, status, prompt, target or self.default_target),
             )
             return cur.lastrowid
 

@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -30,6 +30,9 @@ class Config:
     log_dir: Path = PROJECT_ROOT / "logs"
     allowed_domains: tuple = ("example.com",)
     chromium_path: str = "/usr/bin/chromium"
+    desktop_apps: tuple = ("mousepad",)
+    display: str = ":99"
+    desktop_enabled: bool = False
 
     def __repr__(self) -> str:  # never leak the key through repr/logging
         return (
@@ -45,6 +48,36 @@ class Config:
         return text
 
 
+def desktop_env(display: str) -> dict:
+    """Environment for processes that act on the virtual display.
+
+    Drops everything that could lead a program to the host's own screen (Wayland,
+    Sommelier, the session bus) and everything belonging to the API client.
+    """
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("ANTHROPIC_", "WAYLAND_", "SOMMELIER_", "DISPLAY"))
+        and k != "XAUTHORITY"
+    }
+    env.update(
+        DISPLAY=display, GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb", XDG_SESSION_TYPE="x11",
+        # A single-instance app would otherwise hand the request to a copy of itself
+        # already running on another display.
+        DBUS_SESSION_BUS_ADDRESS="disabled:",
+        GSETTINGS_BACKEND="memory",  # no settings service without the bus
+    )
+    return env
+
+
+def _strict_bool(name: str, value: str | None) -> bool:
+    """False if unset; otherwise only "true" or "false" (any case) is accepted."""
+    if value is None:
+        return False
+    if value.strip().lower() not in ("true", "false"):
+        raise ConfigError(f'{name} in .env must be "true" or "false", got {value!r}')
+    return value.strip().lower() == "true"
+
+
 def _resolve(value: str, default: Path) -> Path:
     if not value:
         return default
@@ -57,7 +90,16 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
 
     Raises ConfigError with a clear message if ANTHROPIC_API_KEY is missing.
     """
-    load_dotenv(env_file if env_file else PROJECT_ROOT / ".env", override=False)
+    env_path = env_file if env_file else PROJECT_ROOT / ".env"
+    load_dotenv(env_path, override=False)
+    # DISPLAY and DESKTOP_ENABLED come from the .env file only. The shell's DISPLAY is the
+    # user's own screen, and a stray variable must not be able to turn the desktop on.
+    from_file = dotenv_values(env_path)
+    display = (from_file.get("DISPLAY") or "").strip() or ":99"
+    # A bare "DESKTOP_ENABLED" line parses as None: present but invalid, not unset.
+    desktop_enabled = _strict_bool(
+        "DESKTOP_ENABLED",
+        (from_file["DESKTOP_ENABLED"] or "") if "DESKTOP_ENABLED" in from_file else None)
 
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not key and require_key:
@@ -75,6 +117,7 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
         raise ConfigError("MAX_STEPS must be at least 1")
 
     domains = os.environ.get("ALLOWED_DOMAINS", "").strip() or "example.com"
+    apps = os.environ.get("DESKTOP_APPS", "").strip() or "mousepad"
     return Config(
         api_key=key,
         model=os.environ.get("ANTHROPIC_MODEL", "").strip() or "claude-sonnet-5-5",
@@ -83,4 +126,7 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
         log_dir=_resolve(os.environ.get("LOG_DIR", "").strip(), PROJECT_ROOT / "logs"),
         allowed_domains=tuple(d.strip().lower() for d in domains.split(",") if d.strip()),
         chromium_path=os.environ.get("CHROMIUM_PATH", "").strip() or "/usr/bin/chromium",
+        desktop_apps=tuple(a.strip() for a in apps.split(",") if a.strip()),
+        display=display,
+        desktop_enabled=desktop_enabled,
     )

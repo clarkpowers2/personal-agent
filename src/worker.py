@@ -14,10 +14,11 @@ from contextlib import contextmanager
 
 from .approvals import Approvals
 from .browser import Browser
-from .computer_tool import ComputerTool
+from .computer_tool import ComputerTool, DesktopClient, DesktopComputerTool
 from .config import Config, mask_key
+from .desktop import Desktop
 from .loop import RunResult, _append_log, run_agent
-from .tasks import DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
+from .tasks import DESKTOP_DISABLED, DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
 
 IDLE_SECONDS = 5
 
@@ -37,8 +38,8 @@ class StopFlag:
 class DenyApprovals(Approvals):
     """Never asks: records what needed approval and denies it."""
 
-    def __init__(self, allowed_domains=()):
-        super().__init__(allowed_domains)
+    def __init__(self, allowed_domains=(), desktop_apps=()):
+        super().__init__(allowed_domains, desktop_apps=desktop_apps)
         self.denied: list[str] = []
 
     def confirm(self, reason: str) -> bool:
@@ -97,18 +98,36 @@ def _launch_browser(cfg: Config, approvals: Approvals) -> Browser:
         return Browser(cfg.chromium_path, nav_guard=approvals.check_navigation)
 
 
+def _open_desktop(cfg: Config, approvals: Approvals) -> Desktop:
+    return Desktop(cfg)
+
+
 def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
-                    browser_factory=_launch_browser) -> str:
+                    browser_factory=_launch_browser, desktop_factory=_open_desktop) -> str:
     """Run one claimed task, save its final status and result, and return the status."""
     task_id = task["id"]
     log_path = cfg.log_dir / f"{task_id}.jsonl"
-    approvals = DenyApprovals(cfg.allowed_domains)
-    browser = result = error = None
+    if task["target"] == "desktop" and not cfg.desktop_enabled:
+        _append_log(log_path, cfg,
+                    {"event": "worker_finish", "status": FAILED, "result": DESKTOP_DISABLED})
+        store.finish(task_id, FAILED, DESKTOP_DISABLED)
+        return FAILED
+    approvals = DenyApprovals(cfg.allowed_domains, cfg.desktop_apps)
+    backend = result = error = None
     try:
-        browser = browser_factory(cfg, approvals)
+        if task["target"] == "desktop":
+            backend = desktop_factory(cfg, approvals)
+            tool = DesktopComputerTool(backend, approvals)
+            task_client = DesktopClient(client, cfg.desktop_apps)
+        elif task["target"] == "browser":
+            backend = browser_factory(cfg, approvals)
+            tool = ComputerTool(backend, approvals)
+            task_client = client
+        else:
+            raise ValueError(f"unknown target {task['target']!r}")
         result = run_agent(
-            client=_GuardedClient(client, approvals, stop), cfg=cfg, browser=browser,
-            tool=_GuardedTool(ComputerTool(browser, approvals), approvals),
+            client=_GuardedClient(task_client, approvals, stop), cfg=cfg, browser=backend,
+            tool=_GuardedTool(tool, approvals),
             prompt=task["prompt"], step_dir=store.task_dir(task_id), log_path=log_path,
         )
     except StopTask:
@@ -116,8 +135,8 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
     finally:
-        if browser is not None:
-            browser.close()
+        if backend is not None:
+            backend.close()
 
     status, text = _outcome(approvals, stop, result, error)
     text = cfg.redact(text)
@@ -141,7 +160,7 @@ def _outcome(approvals: DenyApprovals, stop: StopFlag, result: RunResult | None,
 
 
 def work(cfg: Config, client, store: TaskStore, stop: StopFlag,
-         browser_factory=_launch_browser) -> None:
+         browser_factory=_launch_browser, desktop_factory=_open_desktop) -> None:
     """Claim and run queued tasks until a stop is requested."""
     while not stop.requested:
         task = store.claim_next_task()
@@ -151,7 +170,7 @@ def work(cfg: Config, client, store: TaskStore, stop: StopFlag,
                 time.sleep(0.2)
             continue
         _say(f"task {task['id']} started")
-        status = run_queued_task(task, cfg, client, store, stop, browser_factory)
+        status = run_queued_task(task, cfg, client, store, stop, browser_factory, desktop_factory)
         _say(f"task {task['id']} finished: {status}")
 
 

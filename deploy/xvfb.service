@@ -1,0 +1,11 @@
+[Unit]
+Description=Virtual X display :99 for the personal agent
+
+[Service]
+Type=simple
+ExecStart=Xvfb :99 -screen 0 1280x800x24
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

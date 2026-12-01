@@ -1,5 +1,7 @@
 [Unit]
 Description=Personal browser agent background worker
+After=xvfb.service openbox.service
+Wants=xvfb.service openbox.service
 
 [Service]
 Type=simple
