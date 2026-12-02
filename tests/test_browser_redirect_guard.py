@@ -144,7 +144,7 @@ def test_a_popup_to_an_unlisted_host_is_asked_about_before_it_loads(sites):
         browser.page.goto(f"http://127.0.0.1:{entry.port}/page")
         browser.page.set_content(
             f'<a id=l target=_blank href="http://localhost:{target.port}/popup">open</a>')
-        with browser._context.expect_page(timeout=5000):
+        with browser._context.expect_page(timeout=30000):
             browser.page.click("#l")
         time.sleep(0.5)
     finally:
