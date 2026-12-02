@@ -77,6 +77,9 @@ class ComputerTool:
             if handler is None:
                 return Outcome(f"Unknown tool: {name}", is_error=True, logged_input=out.logged_input)
             res = handler(inp, out)
+            check = getattr(getattr(self, "b", None), "check_form_redirect", None)
+            if check is not None:
+                check()  # a form post that hit a 307/308 fails this step
             if res is not None:
                 out.text = res.text
                 out.image = res.image

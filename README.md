@@ -212,6 +212,16 @@ Connectors:
 A denied action is not performed; the model is told it was denied and the rest of its batch is skipped.
 Typed password text is never written to logs.
 
+## Redirects and local pages
+- Every top-level redirect and popup is checked against `ALLOWED_DOMAINS` before the next host is
+  contacted. Embedded frames are not checked.
+- **A form post answered with a 307 or 308 redirect fails the step** with `redirect would drop the
+  form data`. The redirect is not followed. The first address has already received the form; the
+  redirect target has not. 302 and 303 redirects work as usual.
+- **Local pages:** a page served from a local address that loads a script or data from another
+  local port is blocked by Chromium's local network access check
+  (`ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`).
+
 ## How computer use is wired
 Uses the current toolset type `computer_toolset_20260801` (GA, no beta header; verified against the
 docs). The toolset has no navigation action, so a small custom `navigate` tool is declared beside it.

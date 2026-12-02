@@ -1,12 +1,17 @@
 """Headless system Chromium via Playwright (sync API). Headed mode paints blank here."""
 from __future__ import annotations
 
+import html
 import time
 from typing import Callable
+from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import sync_playwright
 
 VIEWPORT = {"width": 1280, "height": 800}
+MAX_REDIRECTS = 20  # what Chromium itself allows in a chain
+REDIRECT_MARK = "data-agent-redirect"
+NAV_GRACE_MS = 100  # lets a navigation an action has just started reach the route handler
 
 _KEY_MAP = {
     "return": "Enter", "enter": "Enter", "esc": "Escape", "escape": "Escape",
@@ -18,6 +23,10 @@ _KEY_MAP = {
     "home": "Home", "end": "End", "insert": "Insert",
     "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft", "right": "ArrowRight",
 }
+
+
+class FormDataDropped(RuntimeError):
+    """A 307/308 answered a form post; following it here would lose the posted data."""
 
 
 def to_playwright_key(name: str) -> str:
@@ -50,6 +59,12 @@ _ACTIVE_PASSWORD_JS = """
 """
 
 
+def _origin(url: str) -> str:
+    """Scheme and host only: paths and queries can carry secrets."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"[:80]
+
+
 class Browser:
     def __init__(self, chromium_path: str = "/usr/bin/chromium",
                  nav_guard: Callable[[str], bool] | None = None):
@@ -68,26 +83,90 @@ class Browser:
             self._pw.stop()
             raise
         self._last = (VIEWPORT["width"] // 2, VIEWPORT["height"] // 2)
+        self._redirects = 0  # consecutive redirects answered, to stop loops
+        self._fetching = 0   # guarded page loads still waiting for a response
+        self._dropped: str | None = None  # a refused form redirect not yet reported
 
     # --- navigation guard ---------------------------------------------------
+    @staticmethod
+    def _is_top_level_navigation(request) -> bool:
+        if not (request.is_navigation_request() and request.resource_type == "document"):
+            return False
+        try:
+            return request.frame.parent_frame is None  # the top frame of any tab
+        except Exception:
+            return True  # a popup's first request: its frame does not exist yet
+
     def _route(self, route, request):
         try:
-            is_main_nav = (
-                self._nav_guard is not None
-                and request.is_navigation_request()
-                and request.resource_type == "document"
-                and request.frame == self.page.main_frame
-            )
+            is_main_nav = self._nav_guard is not None and self._is_top_level_navigation(request)
         except Exception:
-            is_main_nav = False
+            is_main_nav = self._nav_guard is not None  # when unsure, check rather than skip
         if is_main_nav and not self._nav_guard(request.url):
             route.abort("blockedbyclient")
             return
+        if is_main_nav and request.url.lower().startswith(("http://", "https://")):
+            self._guarded_fetch(route, request)
+            return
         route.continue_()
+
+    def _guarded_fetch(self, route, request) -> None:
+        """Load a page without letting Chromium follow redirects by itself.
+
+        Chromium follows an HTTP redirect inside one request, so this handler would never
+        see where it leads, and a fulfilled redirect is followed the same way. A redirect
+        is therefore answered with a page that moves the browser on. That is a new
+        navigation, so it comes back through the guard like any other.
+        """
+        self._fetching += 1
+        try:
+            response = route.fetch(max_redirects=0)
+        except Exception:
+            route.abort("failed")  # never fall back to a request that could follow it
+            return
+        finally:
+            self._fetching -= 1
+        location = response.headers.get("location")
+        if 300 <= response.status < 400 and location:
+            target = urljoin(request.url, location)
+            if response.status in (307, 308) and request.method not in ("GET", "HEAD"):
+                # These ask for the same method and body again, which the page below cannot do.
+                self._redirects = 0
+                self._dropped = (
+                    f"HTTP {response.status} redirect would drop the form data, so it was not "
+                    f"followed. {_origin(request.url)} received the form; the redirect target "
+                    f"{_origin(target)} did not. Do not treat it as submitted.")
+                route.abort("aborted")  # leaves the current page where it is
+                return
+            self._redirects += 1
+            if (not target.lower().startswith(("http://", "https://"))
+                    or self._redirects > MAX_REDIRECTS):
+                route.abort("blockedbyclient")
+                return
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=(
+                f'<!doctype html><html {REDIRECT_MARK}><meta http-equiv="refresh" content="0;url='
+                + html.escape(target, quote=True) + '"></html>'))
+            return
+        self._redirects = 0
+        route.fulfill(response=response)
+
+    def check_form_redirect(self, timeout: float = 30.0) -> None:
+        """Raise FormDataDropped if a form post has run into a 307/308 since the last check."""
+        deadline = time.monotonic() + timeout
+        try:
+            self.page.wait_for_timeout(NAV_GRACE_MS)
+            while self._fetching and time.monotonic() < deadline:
+                self.page.wait_for_timeout(50)
+        except Exception:
+            pass  # a closed page has nothing more to deliver
+        message, self._dropped = self._dropped, None
+        if message:
+            raise FormDataDropped(message)
 
     # --- required API -------------------------------------------------------
     def goto(self, url: str) -> None:
         self.page.goto(url, wait_until="load", timeout=30000)
+        self._follow_redirects()
 
     def screenshot(self) -> bytes:
         return self.page.screenshot(type="png")
@@ -175,6 +254,27 @@ class Browser:
             self.page.wait_for_load_state("load", timeout=3000)
         except Exception:
             pass
+        self._follow_redirects()
+
+    def _follow_redirects(self, timeout: float = 30.0) -> None:
+        """Wait while a redirect is being followed, so callers see the page it leads to."""
+        deadline = time.monotonic() + timeout
+        errors = 0
+        while time.monotonic() < deadline:
+            try:
+                redirecting = self.page.evaluate(
+                    f"document.documentElement.hasAttribute('{REDIRECT_MARK}')")
+                errors = 0
+            except Exception:
+                errors += 1  # the page may be changing under us; a closed one is not
+                redirecting = errors < 40
+            if not redirecting:
+                try:
+                    self.page.wait_for_load_state("load", timeout=3000)
+                except Exception:
+                    pass
+                return
+            time.sleep(0.05)
 
     # --- page inspection for approvals -----------------------------------------
     def active_is_password(self) -> bool:
