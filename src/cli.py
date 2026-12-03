@@ -1,4 +1,4 @@
-"""CLI: run "<task>", submit "<task>", worker, list, show <id>, connectors, skills."""
+"""CLI: run, submit, worker, telegram-pair, list, show, connectors, skills."""
 from __future__ import annotations
 
 import argparse
@@ -98,6 +98,36 @@ def cmd_worker(args) -> int:
     from .worker import run_worker
 
     return run_worker(cfg)
+
+
+def cmd_telegram_pair(args) -> int:
+    from . import telegram
+
+    cfg = load_config(require_key=False)
+    if not cfg.telegram_token:
+        print("TELEGRAM_BOT_TOKEN is not set in .env.", file=sys.stderr)
+        return 2
+    if telegram.load_owner(cfg) is not None:
+        print(f"Already paired. To pair again, delete {telegram.owner_path(cfg)} first.",
+              file=sys.stderr)
+        return 1
+    code = telegram.new_pairing_code()
+    print(f"Pairing code: {code}")
+    print("Send this to your bot from your own Telegram account: /pair " + code)
+    print(f"Waiting up to {telegram.PAIR_WAIT // 60} minutes...", flush=True)
+    try:
+        chat = telegram.pair(cfg, telegram.TelegramAPI(cfg.telegram_token), code)
+    except telegram.TelegramError as e:
+        print(f"Telegram error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    if chat is None:
+        print("No matching /pair message arrived in time. Nothing was saved.", file=sys.stderr)
+        return 1
+    print(f"Paired. Saved to {telegram.owner_path(cfg)}")
+    return 0
 
 
 def cmd_list(args) -> int:
@@ -206,6 +236,8 @@ def main(argv=None) -> int:
     _add_target(q)
     _add_connector(q)
     w = sub.add_parser("worker", help="run queued tasks until stopped"); w.set_defaults(fn=cmd_worker)
+    tp = sub.add_parser("telegram-pair", help="pair your Telegram account with the bot")
+    tp.set_defaults(fn=cmd_telegram_pair)
     l = sub.add_parser("list", help="list tasks"); l.set_defaults(fn=cmd_list)
     s = sub.add_parser("show", help="show a task"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
     cs = sub.add_parser("connectors", help="inspect connectors").add_subparsers(

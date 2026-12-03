@@ -1,4 +1,5 @@
 anthropic
+httpx
 mcp>=2.3,<3
 playwright
 python-dotenv

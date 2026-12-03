@@ -1,8 +1,10 @@
 """Background worker: runs queued tasks one at a time through the existing agent loop.
 
-Nobody is at a terminal, so every approval is denied and the task stops. Stop requests
-(Ctrl+C / SIGTERM) take effect between steps. Both are done by wrapping the client and
-tool handed to run_agent; the loop itself is unchanged.
+Nobody is at a terminal. By default (APPROVAL_MODE=auto_deny) every approval is denied
+and the task stops; with APPROVAL_MODE=console the worker waits for an answer through the
+console API or Telegram. Stop requests (Ctrl+C / SIGTERM, or the owner's) take effect between steps.
+All of this is done by wrapping the client and tool handed to run_agent; the loop itself
+is unchanged.
 """
 from __future__ import annotations
 
@@ -10,6 +12,7 @@ import asyncio
 import json
 import signal
 import sys
+import threading
 import time
 from contextlib import contextmanager
 
@@ -18,12 +21,15 @@ from .browser import Browser
 from .computer_tool import ComputerTool, DesktopClient, DesktopComputerTool
 from .config import Config, mask_key
 from .connectors.registry import ConnectorError
+from . import telegram
+from .console_approvals import ApprovalWaiter, needs_navigation_check
 from .desktop import Desktop
 from .extensions import Extensions
 from .loop import RunResult, _append_log, run_agent
 from .tasks import DESKTOP_DISABLED, DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
 
 IDLE_SECONDS = 5
+STOPPED_BY_OWNER = "stopped by owner"
 
 
 class StopTask(Exception):
@@ -44,21 +50,72 @@ class DenyApprovals(Approvals):
     def __init__(self, allowed_domains=(), desktop_apps=()):
         super().__init__(allowed_domains, desktop_apps=desktop_apps)
         self.denied: list[str] = []
+        self.aborted = False  # a stop arrived while an action needed approval
 
-    def confirm(self, reason: str) -> bool:
+    def confirm(self, reason: str, risky: bool = False) -> bool:
         self.denied.append(reason)
         return False
+
+    def before_tool(self, name: str, inp: dict) -> None:
+        pass
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.denied) or self.aborted
+
+    def summary(self) -> str:
+        return "Denied automatically (no approval in worker mode): " + " | ".join(self.denied)
+
+
+class ConsoleApprovals(DenyApprovals):
+    """Waits for the owner's answer through the console. Anything but "allow" denies."""
+
+    def __init__(self, waiter: ApprovalWaiter, allowed_domains=(), desktop_apps=()):
+        super().__init__(allowed_domains, desktop_apps=desktop_apps)
+        self.waiter = waiter
+        self.page_url = lambda: ""  # set once the browser exists
+
+    def confirm(self, reason: str, risky: bool = False) -> bool:
+        if self.blocked:  # the task is ending: do not ask again
+            return False
+        url = self.page_url()
+        if url and url != "about:blank":
+            reason = f"{reason} (current page: {url[:200]})"
+        reason = self.waiter.cfg.redact(reason)
+        answer = self.waiter.ask(reason, risky)
+        if answer == "allow":
+            return True
+        if answer == "stopped":
+            self.aborted = True
+            return False
+        why = {
+            "deny": "Denied by owner",
+            "timeout": f"No decision within {self.waiter.cfg.approval_timeout:g} seconds, denied",
+            "unavailable": f"{self.waiter.channel} not running, denied automatically",
+            "unaudited": "Decision had no audit record, denied",
+        }[answer]
+        self.denied.append(f"{why}: {reason}")
+        return False
+
+    def before_tool(self, name: str, inp: dict) -> None:
+        # Ask about a new domain before loading starts: waiting inside the page load
+        # would run into the browser's 30 second navigation timeout.
+        if needs_navigation_check(name, inp):
+            self.check_navigation(inp["url"])
+
+    def summary(self) -> str:
+        return " | ".join(self.denied)
 
 
 class _GuardedClient:
     """The loop calls messages.create once at the start of every step."""
 
-    def __init__(self, client, approvals: DenyApprovals, stop: StopFlag):
-        self._client, self._approvals, self._stop = client, approvals, stop
+    def __init__(self, client, approvals: DenyApprovals, stopping):
+        self._client, self._approvals, self._stopping = client, approvals, stopping
         self.messages = self
 
     def create(self, **kwargs):
-        if self._approvals.denied or self._stop.requested:
+        if self._approvals.blocked or self._stopping():
             raise StopTask
         return self._client.messages.create(**kwargs)
 
@@ -70,8 +127,11 @@ class _GuardedTool:
         self._tool, self._approvals = tool, approvals
 
     def execute(self, name, inp):
+        self._approvals.before_tool(name, inp)
+        if self._approvals.blocked:
+            raise StopTask
         out = self._tool.execute(name, inp)
-        if self._approvals.denied:
+        if self._approvals.blocked:
             raise StopTask
         return out
 
@@ -112,12 +172,29 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
     log_path = cfg.log_dir / f"{task_id}.jsonl"
     if task["target"] == "desktop" and not cfg.desktop_enabled:
         return _fail_before_start(task_id, cfg, store, log_path, DESKTOP_DISABLED)
-    approvals = DenyApprovals(cfg.allowed_domains, cfg.desktop_apps)
+    def owner_stop() -> bool:
+        return store.stop_requested(task_id)
+
+    def stopping() -> bool:
+        return stop.requested or owner_stop()
+
+    waiter = None
+    if cfg.approval_mode in ("console", "telegram"):
+        if cfg.approval_mode == "telegram":
+            waiter = ApprovalWaiter(cfg, store, task_id, stopping, channel="Telegram",
+                                    available=lambda: telegram.channel_is_running(cfg))
+        else:
+            waiter = ApprovalWaiter(cfg, store, task_id, stopping)
+        approvals = ConsoleApprovals(waiter, cfg.allowed_domains, cfg.desktop_apps)
+    else:
+        approvals = DenyApprovals(cfg.allowed_domains, cfg.desktop_apps)
     try:  # a missing or broken connector ends the task before any model call
         extensions = Extensions.open(cfg, approvals, json.loads(task["connectors"]))
     except ConnectorError as e:
         return _fail_before_start(task_id, cfg, store, log_path, str(e))
     cfg = extensions.cfg
+    if waiter is not None:
+        waiter.cfg = cfg  # also masks this task's connector credentials
     backend = result = error = None
     try:
         client = extensions.wrap_client(client)
@@ -127,12 +204,14 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
             task_client = DesktopClient(client, cfg.desktop_apps)
         elif task["target"] == "browser":
             backend = browser_factory(cfg, approvals)
+            if waiter is not None:
+                approvals.page_url = lambda: getattr(backend, "url", "")
             tool = ComputerTool(backend, approvals)
             task_client = client
         else:
             raise ValueError(f"unknown target {task['target']!r}")
         result = run_agent(
-            client=_GuardedClient(task_client, approvals, stop), cfg=cfg, browser=backend,
+            client=_GuardedClient(task_client, approvals, stopping), cfg=cfg, browser=backend,
             tool=_GuardedTool(extensions.wrap_tool(tool), approvals),
             prompt=task["prompt"], step_dir=store.task_dir(task_id), log_path=log_path,
         )
@@ -147,7 +226,7 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
         finally:
             extensions.close()
 
-    status, text = _outcome(approvals, stop, result, error)
+    status, text = _outcome(approvals, stop, result, error, owner_stop())
     text = cfg.redact(text)
     _append_log(log_path, cfg, {"event": "worker_finish", "status": status, "result": text})
     store.finish(task_id, status, text)
@@ -162,11 +241,12 @@ def _fail_before_start(task_id: int, cfg: Config, store: TaskStore, log_path, re
 
 
 def _outcome(approvals: DenyApprovals, stop: StopFlag, result: RunResult | None,
-             error: str | None) -> tuple[str, str]:
+             error: str | None, owner_stopped: bool = False) -> tuple[str, str]:
     if approvals.denied:
-        return NEEDS_APPROVAL, "Denied automatically (no approval in worker mode): " + " | ".join(
-            approvals.denied)
+        return NEEDS_APPROVAL, approvals.summary()
     if result is None:
+        if error is None and owner_stopped:
+            return FAILED, STOPPED_BY_OWNER
         if error is None and stop.requested:
             return FAILED, "interrupted"
         return FAILED, error or "stopped without a result"
@@ -198,7 +278,17 @@ def run_worker(cfg: Config) -> int:
     signal.signal(signal.SIGTERM, stop.set)
     _say(f"worker started: model={cfg.model} api_key={mask_key(cfg.api_key)} "
          f"max_steps={cfg.max_steps}")
-    work(cfg, anthropic.Anthropic(api_key=cfg.api_key), TaskStore(cfg.workspace_dir), stop)
+    store = TaskStore(cfg.workspace_dir)
+    channel_stop = threading.Event()  # set when the worker is done, which ends the chat threads
+    try:
+        telegram.start_channel(cfg, TaskStore(cfg.workspace_dir), channel_stop)
+    except telegram.TelegramLocked as e:
+        _say(f"telegram: {e}; exiting")
+        return 3  # also keeps this worker from running tasks the first one already runs
+    try:
+        work(cfg, anthropic.Anthropic(api_key=cfg.api_key), store, stop)
+    finally:
+        channel_stop.set()
     _say("worker stopped")
     return 0
 

@@ -47,8 +47,12 @@ class Approvals:
         self._ask = ask or _default_ask
         self._session_approved: set[str] = set()
 
-    def confirm(self, reason: str) -> bool:
-        """Ask y/N on the terminal. Anything but y/yes (including EOF) denies."""
+    def confirm(self, reason: str, risky: bool = False) -> bool:
+        """Ask y/N on the terminal. Anything but y/yes (including EOF) denies.
+
+        `risky` marks an action that changes, sends, deletes, launches or enters secrets;
+        channels that can may ask twice. The terminal prompt ignores it.
+        """
         print(f"\n[APPROVAL REQUIRED] {reason}", file=sys.stderr)
         try:
             answer = self._ask("Allow? [y/N]: ")
@@ -78,12 +82,12 @@ class Approvals:
 
     # --- field / form gates -----------------------------------------------
     def check_password_typing(self) -> bool:
-        return self.confirm("About to type into a PASSWORD field.")
+        return self.confirm("About to type into a PASSWORD field.", risky=True)
 
     def check_payment_submit(self, form_summary: str) -> bool:
         return self.confirm(
             "About to submit a form that appears to involve payment: "
-            + form_summary[:160].replace("\n", " ")
+            + form_summary[:160].replace("\n", " "), risky=True
         )
 
     # --- desktop gates ------------------------------------------------------
@@ -91,17 +95,20 @@ class Approvals:
         if not is_sensitive_title(title):
             return True
         return self.confirm(
-            "About to type into a sensitive window: " + title[:160].replace("\n", " "))
+            "About to type into a sensitive window: " + title[:160].replace("\n", " "),
+            risky=True)
 
     def check_launch(self, app: str) -> bool:
         if is_blocked_app(app):
             return self.confirm(
-                f"Launch a blocked app (terminal emulators give shell access): {app[:80]!r}")
+                f"Launch a blocked app (terminal emulators give shell access): {app[:80]!r}",
+                risky=True)
         if app in self.desktop_apps:
             return True
-        return self.confirm(f"Launch an app not in DESKTOP_APPS: {app[:80]!r}")
+        return self.confirm(f"Launch an app not in DESKTOP_APPS: {app[:80]!r}", risky=True)
 
     # --- connector gate -------------------------------------------------------
     def check_connector_write(self, tool: str, arguments: str) -> bool:
         """Every write call asks again; nothing is remembered."""
-        return self.confirm(f"Connector write tool {tool} with arguments {arguments}")
+        return self.confirm(f"Connector write tool {tool} with arguments {arguments}",
+                            risky=True)
