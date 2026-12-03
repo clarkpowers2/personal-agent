@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -238,3 +239,50 @@ class TaskStore:
         d = self.workspace / "tasks" / str(task_id)
         d.mkdir(parents=True, exist_ok=True)
         return d
+
+
+MEMORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('telegram', 'cli')),
+    pinned INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+
+class MemoryRows:
+    """The memory table in the same database. Rows only: the rules are in memory.py."""
+
+    def __init__(self, workspace_dir: Path):
+        workspace = Path(workspace_dir)
+        workspace.mkdir(parents=True, exist_ok=True)
+        self.path = workspace / "tasks.db"
+        self._run(MEMORY_SCHEMA)
+
+    def _run(self, sql: str, values=()):
+        """Run one statement and return (rows, new row id, rows changed)."""
+        with closing(sqlite3.connect(self.path)) as c:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA secure_delete=ON")  # a forgotten item is overwritten on disk
+            with c:
+                cur = c.execute(sql, values)
+                return cur.fetchall(), cur.lastrowid, cur.rowcount
+
+    def insert(self, text: str, created_at: str, source: str) -> int:
+        return self._run("INSERT INTO memory (text, created_at, source) VALUES (?, ?, ?)",
+                         (text, created_at, source))[1]
+
+    def update(self, item_id: int, text: str) -> bool:
+        return self._run("UPDATE memory SET text=? WHERE id=?", (text, item_id))[2] == 1
+
+    def delete(self, item_id: int) -> bool:
+        return self._run("DELETE FROM memory WHERE id=?", (item_id,))[2] == 1
+
+    def get(self, item_id: int):
+        rows = self._run("SELECT * FROM memory WHERE id=?", (item_id,))[0]
+        return rows[0] if rows else None
+
+    def list(self):
+        return self._run("SELECT * FROM memory ORDER BY id")[0]

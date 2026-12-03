@@ -21,6 +21,7 @@ import httpx
 
 from .audit import make_audit
 from .config import Config
+from .memory import MemoryRefused, MemoryStore, parse_id
 from .tasks import QUEUED, RUNNING, WAITING_APPROVAL, TaskStore
 
 # httpx logs the full request URL (token included) when INFO logging is on.
@@ -48,6 +49,11 @@ HELP = ("/task <text> - run a browser task (a plain message does the same)\n"
         "/status <id> - status and last result line\n"
         "/tasks - the last 10 tasks\n"
         "/stop <id> - stop a task at its next step\n"
+        "/remember <text> - save something for later tasks\n"
+        "/memory - list what is saved\n"
+        "/memory edit <number> <text> - replace one item\n"
+        "/forget <number> - delete one item (asks first)\n"
+        "/memory clear - delete everything (asks first)\n"
         "/help - this list")
 
 
@@ -232,6 +238,8 @@ class Bot:
         # (task, approval) -> one-time tokens for the card and for its confirmation message
         self._pending: dict[tuple[int, int], dict] = {}
         self._cards: dict[tuple[int, int], int] = {}   # (task, approval) -> card message id
+        self.memory = MemoryStore(cfg)
+        self._deletions: dict[str, tuple] = {}  # one-time token -> (item numbers, all?, expires)
 
     # -- incoming ----------------------------------------------------------------
     def handle_update(self, update: dict) -> None:
@@ -259,7 +267,7 @@ class Bot:
             self.reply("Slow down: at most 20 commands a minute.")
             return
         self._commands.append(now)
-        command, _, argument = text.partition(" ")
+        command, argument = (text.split(maxsplit=1) + [""])[:2]
         argument = argument.strip()
         if not command.startswith("/"):
             self._submit(text)
@@ -273,6 +281,12 @@ class Bot:
             self._tasks()
         elif command == "/stop":
             self._stop(argument)
+        elif command == "/remember":
+            self._remember(argument)
+        elif command == "/memory":
+            self._memory(argument)
+        elif command == "/forget":
+            self._forget(argument)
         elif command in ("/help", "/start"):
             self.reply(HELP)
         else:
@@ -322,12 +336,96 @@ class Bot:
         else:
             self.reply(f"Task {task_id} is not running.")
 
+    # -- memory ------------------------------------------------------------------------
+    def _remember(self, text: str) -> None:
+        if not text:
+            self.reply("Usage: /remember <text>")
+            return
+        try:
+            self.reply(f"Saved as item {self.memory.add(text, 'telegram')}.")
+        except MemoryRefused as e:
+            self.reply(f"{e} You may want to delete your message from this chat.")
+
+    def _memory(self, argument: str) -> None:
+        if not argument:
+            self._list_memory()
+            return
+        verb, rest = (argument.split(maxsplit=1) + [""])[:2]
+        if verb.lower() == "clear" and not rest:
+            ids = tuple(r["id"] for r in self.memory.list())
+            if not ids:
+                self.reply("Nothing is saved.")
+            else:
+                self._ask_to_delete(f"Delete all {len(ids)} memory item(s)?", ids, "Delete all")
+        elif verb.lower() == "edit":
+            number, text = (rest.split(maxsplit=1) + ["", ""])[:2]
+            item_id = parse_id(number)
+            if item_id is None or not text:
+                self.reply("Usage: /memory edit <number> <text>")
+                return
+            try:
+                done = self.memory.edit(item_id, text)
+            except MemoryRefused as e:
+                self.reply(f"{e} You may want to delete your message from this chat.")
+                return
+            self.reply(f"Item {item_id} updated." if done else f"There is no item {item_id}.")
+        else:
+            self.reply("Usage: /memory, /memory edit <number> <text> or /memory clear")
+
+    def _list_memory(self) -> None:
+        items = self.memory.list()
+        if not items:
+            self.reply("Nothing is saved. Add with /remember <text>.")
+            return
+        page = ""
+        for r in items:
+            line = f"{r['id']}. {self.cfg.redact(r['text'])}"
+            if page and len(page) + len(line) + 1 > CARD_LIMIT:
+                self.reply(page)
+                page = ""
+            page = f"{page}\n{line}" if page else line
+        self.reply(page)
+
+    def _forget(self, argument: str) -> None:
+        item_id = parse_id(argument)
+        if item_id is None:
+            self.reply("Usage: /forget <number> (see /memory)")
+        elif self.memory.get(item_id) is None:
+            self.reply(f"There is no item {item_id}.")
+        else:  # the card names the number only, never the text
+            self._ask_to_delete(f"Forget memory item {item_id}?", (item_id,), "Forget")
+
+    def _ask_to_delete(self, question: str, ids: tuple, yes: str) -> None:
+        token = secrets.token_hex(8)
+        self._deletions[token] = (ids, self.clock() + self.cfg.approval_timeout)
+        minutes = max(1, round(self.cfg.approval_timeout / 60))
+        self.reply(f"{question}\n\nOnly {yes} deletes; Cancel, or no answer within {minutes} "
+                   "min, keeps everything.",
+                   buttons=[{"text": "Cancel", "callback_data": f"mem:n:{token}"},
+                            {"text": yes, "callback_data": f"mem:y:{token}"}])
+
+    def _on_memory_button(self, query: dict, verb: str, token: str) -> None:
+        pending = self._deletions.pop(token, None) if verb in ("y", "n") else None
+        if pending is None or self.clock() > pending[1]:
+            self.api.answer_callback(query["id"], "No longer valid.")
+        elif verb == "n":
+            self.api.answer_callback(query["id"], "Cancelled")
+            self.reply("Cancelled; nothing was deleted.")
+        else:
+            count = self.memory.clear(pending[0])  # only what existed when the card was sent
+            self.api.answer_callback(query["id"], "Deleted")
+            self.reply(f"Deleted {count} memory item(s).")
+
     # -- approval buttons -----------------------------------------------------------
     def _on_callback(self, query: dict, update_id: int | None = None) -> None:
         message = query.get("message") or {}
         if not self._is_owner(message.get("chat") or {}, query.get("from") or {}):
             return
         if message.get("date", 0) < self.cutoff:
+            return
+        data = query.get("data", "")
+        if data.startswith("mem:"):
+            self._on_memory_button(query, *(data.split(":", 2)[1:] + [""])[:2])
             return
         try:
             verb, task, number, token = query.get("data", "").split(":")

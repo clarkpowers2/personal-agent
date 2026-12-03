@@ -45,9 +45,24 @@ def _text_of(content) -> str:
 
 def _append_log(path: Path, cfg: Config, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    record = {k: v if k in _OWN_FIELDS else _without_memory(cfg, v) for k, v in record.items()}
     line = cfg.redact(json.dumps(record, ensure_ascii=False, default=str))
     with open(path, "a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+# log fields the agent fills in itself: hiding memory there would only damage the log
+_OWN_FIELDS = ("ts", "event", "model", "stop_reason", "screenshot")
+
+
+def _without_memory(cfg: Config, value):
+    if isinstance(value, str):
+        return cfg.hide_memory(value)
+    if isinstance(value, dict):
+        return {k: _without_memory(cfg, v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_memory(cfg, v) for v in value]
+    return value
 
 
 def run_agent(*, client, cfg: Config, browser, tool, prompt: str,

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -46,6 +48,7 @@ class Config:
     console_port: int = 8788
     telegram_token: str = ""  # never printed; redact() hides it
     state_dir: Path = PROJECT_ROOT / "state"
+    memory: tuple = ()  # (number, text) of saved memory items, only so they can be hidden
 
     def __repr__(self) -> str:  # never leak the key through repr/logging
         return (
@@ -67,6 +70,25 @@ class Config:
             # also as it appears inside a JSON log line
             for form in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
                 text = text.replace(form, masks[value])
+        return text
+
+    def hide_memory(self, text: str) -> str:
+        """Replace the text of any saved memory item with its number.
+
+        Finds an item quoted whole (any case or spacing, also JSON- or URL-encoded), not a
+        part of one or a rewording. For logs and approval cards; results are not changed.
+        """
+        for number, item in sorted(self.memory, key=lambda m: len(m[1]), reverse=True):
+            for form in {item, json.dumps(item)[1:-1], json.dumps(item, ensure_ascii=False)[1:-1],
+                         quote(item), quote(item, safe=""), quote_plus(item)}:
+                pattern = r"\s+".join(re.escape(part) for part in form.split())
+                if not pattern:
+                    continue
+                if form[0].isalnum():  # a short item must not blank out parts of words
+                    pattern = r"(?<![^\W_])" + pattern
+                if form[-1].isalnum():
+                    pattern += r"(?![^\W_])"
+                text = re.sub(pattern, f"[memory item {number}]", text, flags=re.IGNORECASE)
         return text
 
 

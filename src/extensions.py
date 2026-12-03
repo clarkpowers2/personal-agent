@@ -150,7 +150,8 @@ class Extensions:
             return Outcome(self.cfg.redact(skill.instructions), logged_input=logged)
         connection, connector, tool = self._remote[name]
         if tool.write:
-            shown = self.cfg.redact(json.dumps(inp, ensure_ascii=False, default=str))[:300]
+            shown = self.approvals.hide(
+                self.cfg.redact(json.dumps(inp, ensure_ascii=False, default=str)))[:300]
             what = self.cfg.redact(f"{connector.name}.{tool.name}")
             if connector.permission != "read_write" or not self.approvals.check_connector_write(
                     what, shown):

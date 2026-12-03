@@ -268,6 +268,7 @@ Setup, once:
 | `/status <id>` | Status and last result line. |
 | `/tasks` | The last 10 tasks. |
 | `/stop <id>` | Stop at its next step. |
+| `/remember`, `/memory`, `/forget` | See "Memory". |
 | `/help` | List the commands. |
 
 At most 20 commands a minute are accepted. Messages older than 5 minutes when the worker
@@ -296,6 +297,39 @@ If the text is too long to show in full, only Deny is offered.
 
 Results are sent when a task finishes (3500 characters at most), with the newest screenshot
 if it is under 5 MB. Only tasks submitted from the chat are reported there.
+
+## Memory
+Facts you ask the agent to keep, stored in the `memory` table of `workspace/tasks.db`. Before
+each task (`run` or `worker`) the newest 50 items are added to the model's instructions, so
+**saved text is sent to the model with every task**. Only your commands write to it; the model
+has no tool that can.
+
+| Telegram | CLI (`python -m src.cli ...`) | Does |
+|---|---|---|
+| `/remember <text>` | `memory add <text>` | Save an item (500 characters at most). |
+| `/memory` | `memory list` | List items with their numbers. |
+| `/memory edit <number> <text>` | `memory edit <number> <text>` | Replace one item. |
+| `/forget <number>` | `memory forget <number>` | Delete one item, after you confirm. |
+| `/memory clear` | `memory clear` | Delete all items, after you confirm. |
+
+```bash
+python -m src.cli memory add "I prefer aisle seats"
+python -m src.cli memory list
+python -m src.cli memory forget 1     # asks [y/N]
+```
+
+- Numbers are never reused.
+- **Secrets are refused** (`src/sensitive.py`): anything mentioning a password, text shaped like
+  an API key, token, card, bank account or SSN, any run of 9 or more digits, and the agent's own
+  keys. This is pattern matching: a password that is an ordinary word, not called a password, is
+  not recognised. Text typed after `memory add` also stays in your shell history, and a
+  `/remember` message stays in your Telegram chat, even when refused.
+- **Logs** get only the action and item number (`logs/memory.jsonl`) and the recalled count.
+  A saved item quoted whole in a task log or approval card is replaced with `[memory item N]`.
+  A part or rewording of an item is not caught. Task results, task text and screenshots are not
+  altered.
+- Search is not by meaning: the model gets the newest 50 and nothing older. The `pinned` flag is
+  stored but nothing sets or uses it yet. The agent does not suggest items.
 
 ## Approvals (default DENY - only `y`/`yes` allows)
 You are prompted before the agent:

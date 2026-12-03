@@ -26,6 +26,7 @@ from .console_approvals import ApprovalWaiter, needs_navigation_check
 from .desktop import Desktop
 from .extensions import Extensions
 from .loop import RunResult, _append_log, run_agent
+from .memory import recall
 from .tasks import DESKTOP_DISABLED, DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
 
 IDLE_SECONDS = 5
@@ -53,7 +54,7 @@ class DenyApprovals(Approvals):
         self.aborted = False  # a stop arrived while an action needed approval
 
     def confirm(self, reason: str, risky: bool = False) -> bool:
-        self.denied.append(reason)
+        self.denied.append(self.hide(reason))
         return False
 
     def before_tool(self, name: str, inp: dict) -> None:
@@ -80,8 +81,8 @@ class ConsoleApprovals(DenyApprovals):
             return False
         url = self.page_url()
         if url and url != "about:blank":
-            reason = f"{reason} (current page: {url[:200]})"
-        reason = self.waiter.cfg.redact(reason)
+            reason = f"{reason} (current page: {self.hide(url)[:200]})"
+        reason = self.hide(self.waiter.cfg.redact(reason))
         answer = self.waiter.ask(reason, risky)
         if answer == "allow":
             return True
@@ -188,6 +189,10 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
         approvals = ConsoleApprovals(waiter, cfg.allowed_domains, cfg.desktop_apps)
     else:
         approvals = DenyApprovals(cfg.allowed_domains, cfg.desktop_apps)
+    memory = recall(cfg)
+    cfg = memory.cfg
+    approvals.hide = cfg.hide_memory
+    _append_log(log_path, cfg, {"event": "memory_recall", "count": memory.count})
     try:  # a missing or broken connector ends the task before any model call
         extensions = Extensions.open(cfg, approvals, json.loads(task["connectors"]))
     except ConnectorError as e:
@@ -197,7 +202,7 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
         waiter.cfg = cfg  # also masks this task's connector credentials
     backend = result = error = None
     try:
-        client = extensions.wrap_client(client)
+        client = extensions.wrap_client(memory.wrap_client(client))
         if task["target"] == "desktop":
             backend = desktop_factory(cfg, approvals)
             tool = DesktopComputerTool(backend, approvals)

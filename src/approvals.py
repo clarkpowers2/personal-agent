@@ -46,6 +46,8 @@ class Approvals:
         self.allowed = tuple(d.lower().lstrip(".") for d in allowed_domains)
         self._ask = ask or _default_ask
         self._session_approved: set[str] = set()
+        # replaces saved memory text with its item number in anything an approval shows
+        self.hide: Callable[[str], str] = lambda text: text
 
     def confirm(self, reason: str, risky: bool = False) -> bool:
         """Ask y/N on the terminal. Anything but y/yes (including EOF) denies.
@@ -53,7 +55,7 @@ class Approvals:
         `risky` marks an action that changes, sends, deletes, launches or enters secrets;
         channels that can may ask twice. The terminal prompt ignores it.
         """
-        print(f"\n[APPROVAL REQUIRED] {reason}", file=sys.stderr)
+        print(f"\n[APPROVAL REQUIRED] {self.hide(reason)}", file=sys.stderr)
         try:
             answer = self._ask("Allow? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
@@ -73,7 +75,7 @@ class Approvals:
         host = urlparse(url).hostname or ""
         if host and self._host_ok(host):
             return True
-        label = host or url[:80]
+        label = self.hide(host or url)[:80]
         if self.confirm(f"Navigate to a domain not in the allowlist: {label}"):
             if host:
                 self._session_approved.add(host.lower())
@@ -87,7 +89,7 @@ class Approvals:
     def check_payment_submit(self, form_summary: str) -> bool:
         return self.confirm(
             "About to submit a form that appears to involve payment: "
-            + form_summary[:160].replace("\n", " "), risky=True
+            + self.hide(form_summary)[:160].replace("\n", " "), risky=True
         )
 
     # --- desktop gates ------------------------------------------------------
@@ -95,17 +97,18 @@ class Approvals:
         if not is_sensitive_title(title):
             return True
         return self.confirm(
-            "About to type into a sensitive window: " + title[:160].replace("\n", " "),
+            "About to type into a sensitive window: " + self.hide(title)[:160].replace("\n", " "),
             risky=True)
 
     def check_launch(self, app: str) -> bool:
         if is_blocked_app(app):
             return self.confirm(
-                f"Launch a blocked app (terminal emulators give shell access): {app[:80]!r}",
+                "Launch a blocked app (terminal emulators give shell access): "
+                f"{self.hide(app)[:80]!r}",
                 risky=True)
         if app in self.desktop_apps:
             return True
-        return self.confirm(f"Launch an app not in DESKTOP_APPS: {app[:80]!r}", risky=True)
+        return self.confirm(f"Launch an app not in DESKTOP_APPS: {self.hide(app)[:80]!r}", risky=True)
 
     # --- connector gate -------------------------------------------------------
     def check_connector_write(self, tool: str, arguments: str) -> bool:

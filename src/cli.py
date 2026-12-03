@@ -1,4 +1,4 @@
-"""CLI: run, submit, worker, console, telegram-pair, list, show, connectors, skills."""
+"""CLI: run, submit, worker, console, telegram-pair, list, show, memory, connectors, skills."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,7 @@ import sys
 
 from .config import ConfigError, load_config, mask_key
 from .connectors.registry import ConnectorError, credentials, load_registry
+from .memory import MemoryRefused, MemoryStore, parse_id, recall
 from .skills import load_skills
 from .tasks import DESKTOP_DISABLED, FAILED, QUEUED, TaskStore
 
@@ -32,7 +33,11 @@ def cmd_run(args) -> int:
 
     store = TaskStore(cfg.workspace_dir, default_target=args.target,
                       default_connectors=args.connector)
+    memory = recall(cfg)
+    cfg = memory.cfg
+    print(f"memory: {memory.count} item(s) recalled", file=sys.stderr)
     approvals = Approvals(cfg.allowed_domains, desktop_apps=cfg.desktop_apps)
+    approvals.hide = cfg.hide_memory
     try:  # a missing or broken connector ends the task before any model call
         extensions = Extensions.open(cfg, approvals, args.connector)
     except ConnectorError as e:
@@ -50,7 +55,7 @@ def cmd_run(args) -> int:
         else:
             backend = Browser(cfg.chromium_path, nav_guard=approvals.check_navigation)
             tool = ComputerTool(backend, approvals)
-        client = extensions.wrap_client(anthropic.Anthropic(api_key=cfg.api_key))
+        client = extensions.wrap_client(memory.wrap_client(anthropic.Anthropic(api_key=cfg.api_key)))
         if desktop:
             client = DesktopClient(client, cfg.desktop_apps)
         task_id, result = run_task(args.task, cfg, client, backend,
@@ -166,6 +171,93 @@ def cmd_show(args) -> int:
     return 0
 
 
+def _memory() -> MemoryStore:
+    return MemoryStore(load_config(require_key=False))
+
+
+def _confirmed(question: str) -> bool:
+    """Only y/yes goes ahead; anything else, including no input, cancels."""
+    try:
+        return input(f"{question} [y/N]: ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def cmd_memory_list(args) -> int:
+    items = _memory().list()
+    if not items:
+        print("No memory items.")
+    for r in items:
+        pin = "pinned" if r["pinned"] else ""
+        print(f"{r['id']:>4}  {r['created_at']}  {r['source']:<8}  {pin:<6}  {r['text']}")
+    return 0
+
+
+def cmd_memory_add(args) -> int:
+    try:
+        print(f"Saved as item {_memory().add(' '.join(args.text), 'cli')}.")
+    except MemoryRefused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_memory_edit(args) -> int:
+    item_id = parse_id(args.number)
+    try:
+        if item_id is None or not _memory().edit(item_id, " ".join(args.text)):
+            print("No memory item with that number.", file=sys.stderr)
+            return 1
+    except MemoryRefused as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(f"Item {item_id} updated.")
+    return 0
+
+
+def cmd_memory_forget(args) -> int:
+    store, item_id = _memory(), parse_id(args.number)
+    item = store.get(item_id) if item_id else None
+    if item is None:
+        print("No memory item with that number.", file=sys.stderr)
+        return 1
+    if not _confirmed(f"Forget memory item {item_id}?"):
+        print("Cancelled; nothing was deleted.")
+        return 1
+    if not store.forget(item_id):
+        print("That item is already gone.", file=sys.stderr)
+        return 1
+    print(f"Forgot item {item_id}.")
+    return 0
+
+
+def cmd_memory_clear(args) -> int:
+    store = _memory()
+    ids = [r["id"] for r in store.list()]
+    if not ids:
+        print("No memory items.")
+        return 0
+    if not _confirmed(f"Delete all {len(ids)} memory item(s)?"):
+        print("Cancelled; nothing was deleted.")
+        return 1
+    print(f"Deleted {store.clear(ids)} item(s).")
+    return 0
+
+
+def _add_memory(sub) -> None:
+    ms = sub.add_parser("memory", help="see and change what the agent remembers").add_subparsers(
+        dest="action", required=True)
+    ms.add_parser("list", help="list saved items").set_defaults(fn=cmd_memory_list)
+    a = ms.add_parser("add", help="save an item")
+    a.add_argument("text", nargs="+"); a.set_defaults(fn=cmd_memory_add)
+    e = ms.add_parser("edit", help="replace an item's text")
+    e.add_argument("number"); e.add_argument("text", nargs="+"); e.set_defaults(fn=cmd_memory_edit)
+    f = ms.add_parser("forget", help="delete one item (asks first)")
+    f.add_argument("number"); f.set_defaults(fn=cmd_memory_forget)
+    ms.add_parser("clear", help="delete every item (asks first)").set_defaults(fn=cmd_memory_clear)
+
+
 def cmd_connectors_list(args) -> int:
     """Reads connectors.toml only: starts nothing and uses no network."""
     cfg = load_config(require_key=False)
@@ -253,6 +345,7 @@ def main(argv=None) -> int:
     c.set_defaults(fn=cmd_console)
     l = sub.add_parser("list", help="list tasks"); l.set_defaults(fn=cmd_list)
     s = sub.add_parser("show", help="show a task"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
+    _add_memory(sub)
     cs = sub.add_parser("connectors", help="inspect connectors").add_subparsers(
         dest="action", required=True)
     cs.add_parser("list", help="list connectors").set_defaults(fn=cmd_connectors_list)
