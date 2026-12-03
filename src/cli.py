@@ -1,4 +1,4 @@
-"""CLI: run, submit, worker, telegram-pair, list, show, connectors, skills."""
+"""CLI: run, submit, worker, console, telegram-pair, list, show, connectors, skills."""
 from __future__ import annotations
 
 import argparse
@@ -98,6 +98,17 @@ def cmd_worker(args) -> int:
     from .worker import run_worker
 
     return run_worker(cfg)
+
+
+def cmd_console(args) -> int:
+    cfg = load_config(require_key=False)
+    if not cfg.console_token:
+        print("Config error: CONSOLE_TOKEN is not set in .env; the console will not start.",
+              file=sys.stderr)
+        return 2
+    from .web import run_console
+
+    return run_console(cfg)
 
 
 def cmd_telegram_pair(args) -> int:
@@ -238,6 +249,8 @@ def main(argv=None) -> int:
     w = sub.add_parser("worker", help="run queued tasks until stopped"); w.set_defaults(fn=cmd_worker)
     tp = sub.add_parser("telegram-pair", help="pair your Telegram account with the bot")
     tp.set_defaults(fn=cmd_telegram_pair)
+    c = sub.add_parser("console", help="serve the console API on 127.0.0.1")
+    c.set_defaults(fn=cmd_console)
     l = sub.add_parser("list", help="list tasks"); l.set_defaults(fn=cmd_list)
     s = sub.add_parser("show", help="show a task"); s.add_argument("id", type=int); s.set_defaults(fn=cmd_show)
     cs = sub.add_parser("connectors", help="inspect connectors").add_subparsers(

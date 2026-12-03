@@ -1,5 +1,7 @@
 anthropic
+fastapi
 httpx
+uvicorn
 mcp>=2.3,<3
 playwright
 python-dotenv

@@ -1,0 +1,13 @@
+[Unit]
+Description=Personal agent console API (loopback only)
+
+[Service]
+Type=simple
+ExecStart=%h/personal-agent/.venv/bin/python -m src.cli console
+WorkingDirectory=%h/personal-agent
+EnvironmentFile=%h/personal-agent/.env
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
