@@ -32,6 +32,10 @@ cp .env.example .env      # then edit .env and set ANTHROPIC_API_KEY
 | `DESKTOP_APPS` | `mousepad` | Comma list of apps the desktop target may launch. |
 | `DESKTOP_ENABLED` | `false` | `true` or `false`; the desktop target works only when `true` (`.env` only). |
 | `DESKTOP_RUN_AS` | `agentdesk` | Linux user that launched desktop apps run as (`.env` only). |
+| `CONSOLE_TOKEN` | (empty) | Bearer token for the console API (`.env` only). |
+| `CONSOLE_PORT` | `8788` | Console API port on `127.0.0.1` (`.env` only). |
+| `APPROVAL_MODE` | `auto_deny` | `auto_deny`, `console` or `telegram` (`.env` only). |
+| `TELEGRAM_BOT_TOKEN` | (empty) | Telegram bot token; empty keeps Telegram off (`.env` only). |
 | `DISPLAY` | `:99` | Virtual display for the desktop target (`.env` only). |
 
 ## Usage
@@ -55,13 +59,15 @@ checks again every 5 seconds when the queue is empty.
 |---|---|
 | `queued` | Waiting for a worker. |
 | `running` | Claimed by a worker (or started by `run`). |
+| `waiting_approval` | Console mode: waiting for your decision. |
 | `done` | Finished; the result holds the answer. |
 | `failed` | API or runtime error, `MAX_STEPS` reached, or `interrupted`. The result gives the reason. |
 | `refused` | The model refused the task. |
 | `needs_approval` | An action needed approval. It was denied, the task stopped, and the result names the action. |
 
-**No approvals in worker mode.** There is nobody to ask, so every approval (see below) is denied
-and that task stops. To do it with a prompt, use `run`.
+**Approvals in worker mode.** By default there is nobody to ask, so every approval (see below)
+is denied and that task stops. To answer them, use `run`, or the console mode described under
+"Console API".
 
 **Stopping.** On Ctrl+C or SIGTERM the worker finishes the current step, marks the task `failed`
 with reason `interrupted`, and exits 0. If that step was the one that completed the task, it is
@@ -193,6 +199,104 @@ Skills are instructions you write for the agent, one folder each in `skills/`. T
 their names and descriptions and loads the text when it needs it. It has no tool to create or
 change them. `python -m src.cli skills list` shows them; see `skills/README.md`.
 
+## Console API
+A JSON API for submitting tasks, following them and answering approvals. There are no web
+pages. It listens on `127.0.0.1` only (port `CONSOLE_PORT`, default 8788), and every request
+needs `Authorization: Bearer <CONSOLE_TOKEN>`.
+
+```bash
+pip install -r requirements.txt
+# add a random CONSOLE_TOKEN to .env without showing it
+printf '\nCONSOLE_TOKEN=%s\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')" >> .env
+python -m src.cli console
+```
+As a service:
+```bash
+cp deploy/personal-agent-console.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now personal-agent-console.service
+```
+
+To call it, keep the token out of your shell history and the process list:
+```bash
+auth() { awk -F= '$1=="CONSOLE_TOKEN"{sub(/^[^=]*=/,""); print "header = \"Authorization: Bearer " $0 "\""}' .env; }
+auth | curl -s -K - http://127.0.0.1:8788/api/tasks
+auth | curl -s -K - -H 'Content-Type: application/json' -d '{"prompt":"..."}' http://127.0.0.1:8788/api/tasks
+auth | curl -s -K - -H 'Content-Type: application/json' -d '{"decision":"deny"}' http://127.0.0.1:8788/api/tasks/1/approval
+```
+
+| Route | Purpose |
+|---|---|
+| `POST /api/tasks` | Submit `{"prompt", "target"?, "connectors"?}`. |
+| `GET /api/tasks` | All tasks, newest first. |
+| `GET /api/tasks/{id}` | Status, result, steps, screenshot names, and the open approval. |
+| `GET /api/tasks/{id}/screenshots/step-NNN.png` | One screenshot. |
+| `POST /api/tasks/{id}/approval` | `{"decision": "allow" or "deny", "approval_id"?}`; only while waiting. Send `approval_id` so a late answer cannot apply to a later action. |
+| `POST /api/tasks/{id}/stop` | Stop a running task at its next step (`failed`, `stopped by owner`). |
+
+### Approval modes
+`APPROVAL_MODE` in `.env` controls the worker (restart it after a change):
+- `auto_deny` (default): anything needing approval is denied and the task ends `needs_approval`.
+- `console`: the task shows `waiting_approval` and waits up to 600 seconds. Only `allow` lets
+  the action run. `deny` or no answer ends the task `needs_approval`. If the console is not
+  running when approval is needed, the worker denies at once.
+
+The worker runs one task at a time, so others stay queued while it waits. `python -m src.cli
+run` still asks at the terminal.
+
+## Telegram
+Text commands to a Telegram bot; the worker runs them and sends back the result and a
+screenshot. The bot uses long polling, so no public address is needed. It runs inside the
+worker, so it works while `personal-agent-worker.service` is running.
+
+**Privacy:** Telegram chats are not end-to-end encrypted. Task text, results and screenshots
+pass through Telegram's servers. Do not run tasks whose pages or results you would not send
+there.
+
+Setup, once:
+1. In Telegram, talk to `@BotFather`, send `/newbot` and copy the token it gives you.
+2. Put it in `.env` as `TELEGRAM_BOT_TOKEN=...` (never anywhere else), then
+   `systemctl --user restart personal-agent-worker.service`.
+3. Run `python -m src.cli telegram-pair`. It prints a six-digit code. From your own Telegram
+   account, send the bot `/pair <code>`. Your chat id is saved to `state/telegram_owner.json`
+   (git-ignored; it holds only that id). Pairing refuses to run again until you delete that
+   file, and the bot ignores every chat but the paired private one, without replying.
+
+| Command | Does |
+|---|---|
+| `/task <text>` or a plain message | Submit a browser task; replies with its id. |
+| `/status <id>` | Status and last result line. |
+| `/tasks` | The last 10 tasks. |
+| `/stop <id>` | Stop at its next step. |
+| `/help` | List the commands. |
+
+At most 20 commands a minute are accepted. Messages older than 5 minutes when the worker
+starts are ignored.
+
+**Approvals in the chat.** With `APPROVAL_MODE=telegram` in `.env` (restart the worker), a task
+that needs approval sends the exact action text with two buttons, **Deny first, then Allow**,
+so a stray tap lands on the safe one. No answer for 600 seconds is a deny. Each card works once.
+If the text is too long to show in full, only Deny is offered.
+
+- **Second confirmation.** For an action that writes, sends, deletes, launches an app, types
+  into a password or sensitive window, or submits a payment, the first Allow tap decides
+  nothing. It sends a separate "Confirm allow?" message with **Cancel** and **Confirm**; only
+  Confirm records an allow. Cancel, or no answer, counts as deny. Ordinary navigation to a new
+  domain needs one tap.
+- **Notices.** After each decision the bot sends a separate message, `Task N allowed at
+  HH:MM:SS` or `Task N denied at HH:MM:SS` (also when time runs out or the task is stopped).
+  The original card is never edited.
+- **Audit record.** Every decision is stored in the task row (`approval_audit`) and in
+  `logs/<id>.jsonl` with its source, Telegram `update_id`, `message_id`, a time, and a salted
+  hash of the sender id (the salt is in `state/audit_salt`; the id itself is never stored). A
+  decision without a complete record is treated as deny.
+- **One poller.** The worker takes `state/telegram.lock` when Telegram is on. A second worker
+  exits with `another worker already polls Telegram` (status 3) instead of competing for
+  updates. If the bot is not running or not paired, approvals are denied at once.
+
+Results are sent when a task finishes (3500 characters at most), with the newest screenshot
+if it is under 5 MB. Only tasks submitted from the chat are reported there.
+
 ## Approvals (default DENY - only `y`/`yes` allows)
 You are prompted before the agent:
 1. types into a `type=password` field,
@@ -234,4 +338,4 @@ Browser tests launch real headless Chromium (about 30s per launch on this machin
 needs internet access to example.com.
 
 ## Scope
-No viewing the desktop from another device, scheduling, remote access, or multi-agent.
+No web pages, viewing the desktop from another device, scheduling, remote access, or multi-agent.
