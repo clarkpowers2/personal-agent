@@ -4,6 +4,7 @@
 connectors.toml
 .venv/
 workspace/
+state/
 logs/
 __pycache__/
 .pytest_cache/

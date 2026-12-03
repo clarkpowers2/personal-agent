@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .audit import valid_audit
 
 # Statuses used by the queue/worker. "running" is also set by `run`, which may in
 # addition record max_steps, stopped, error or interrupted.
@@ -14,6 +17,7 @@ DONE = "done"
 FAILED = "failed"
 REFUSED = "refused"
 NEEDS_APPROVAL = "needs_approval"
+WAITING_APPROVAL = "waiting_approval"  # console mode: a running task awaiting a decision
 
 # Result of a failed desktop task while DESKTOP_ENABLED is false.
 DESKTOP_DISABLED = "desktop disabled"
@@ -26,13 +30,35 @@ CREATE TABLE IF NOT EXISTS tasks (
     prompt TEXT NOT NULL,
     result TEXT,
     target TEXT NOT NULL DEFAULT 'browser',
-    connectors TEXT NOT NULL DEFAULT '[]'
+    connectors TEXT NOT NULL DEFAULT '[]',
+    approval_id INTEGER NOT NULL DEFAULT 0,
+    approval_action TEXT,
+    approval_decision TEXT,
+    approval_expires REAL,
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL DEFAULT '',
+    tg_progress TEXT NOT NULL DEFAULT '',
+    tg_shot TEXT NOT NULL DEFAULT '',
+    tg_approval INTEGER NOT NULL DEFAULT 0,
+    approval_risky INTEGER NOT NULL DEFAULT 0,
+    approval_audit TEXT
 )
 """
 # Columns added since the first release: name -> definition.
 ADDED_COLUMNS = {
     "target": "TEXT NOT NULL DEFAULT 'browser'",
     "connectors": "TEXT NOT NULL DEFAULT '[]'",
+    "approval_id": "INTEGER NOT NULL DEFAULT 0",
+    "approval_action": "TEXT",
+    "approval_decision": "TEXT",
+    "approval_expires": "REAL",
+    "stop_requested": "INTEGER NOT NULL DEFAULT 0",
+    "origin": "TEXT NOT NULL DEFAULT ''",          # "telegram" if submitted from the chat
+    "tg_progress": "TEXT NOT NULL DEFAULT ''",     # "" -> "text" -> "done" (result reported)
+    "tg_shot": "TEXT NOT NULL DEFAULT ''",         # last screenshot sent to the chat
+    "tg_approval": "INTEGER NOT NULL DEFAULT 0",   # last approval whose card was sent
+    "approval_risky": "INTEGER NOT NULL DEFAULT 0",  # 1: needs a second confirmation tap
+    "approval_audit": "TEXT",                      # JSON record of who decided, and how
 }
 
 
@@ -67,14 +93,15 @@ class TaskStore:
                         raise
 
     def create(self, prompt: str, status: str = RUNNING, target: str | None = None,
-               connectors=None) -> int:
+               connectors=None, origin: str = "") -> int:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._conn() as c:
             cur = c.execute(
-                "INSERT INTO tasks (created_at, status, prompt, result, target, connectors) "
-                "VALUES (?, ?, ?, NULL, ?, ?)",
+                "INSERT INTO tasks (created_at, status, prompt, result, target, connectors, "
+                "origin) VALUES (?, ?, ?, NULL, ?, ?, ?)",
                 (now, status, prompt, target or self.default_target,
-                 json.dumps(list(self.default_connectors if connectors is None else connectors))),
+                 json.dumps(list(self.default_connectors if connectors is None else connectors)),
+                 origin),
             )
             return cur.lastrowid
 
@@ -96,6 +123,104 @@ class TaskStore:
             return row
         finally:
             c.close()  # closing rolls back anything left uncommitted
+
+    # --- what the Telegram channel still has to send ----------------------------
+    def waiting_for_card(self):
+        """Tasks waiting for an answer whose approval card has not been sent."""
+        with self._conn() as c:
+            return c.execute(
+                "SELECT * FROM tasks WHERE status=? AND approval_decision IS NULL "
+                "AND approval_id != tg_approval", (WAITING_APPROVAL,)).fetchall()
+
+    def finished_to_report(self):
+        """Finished tasks submitted from the chat whose result is not fully sent."""
+        with self._conn() as c:
+            return c.execute(
+                "SELECT * FROM tasks WHERE origin='telegram' AND tg_progress != 'done' "
+                "AND status NOT IN (?, ?, ?) ORDER BY id", (QUEUED, RUNNING, WAITING_APPROVAL)
+            ).fetchall()
+
+    def set_card_sent(self, task_id: int, approval_id: int) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE tasks SET tg_approval=? WHERE id=?", (approval_id, task_id))
+
+    def set_report(self, task_id: int, progress: str, shot: str) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE tasks SET tg_progress=?, tg_shot=? WHERE id=?",
+                      (progress, shot, task_id))
+
+    # --- approvals and stop requests (console) --------------------------------
+    def request_approval(self, task_id: int, action: str, expires: float,
+                         risky: bool = False) -> int:
+        """Mark a running task as waiting and return the number of this request."""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET status=?, approval_id=approval_id+1, approval_action=?, "
+                "approval_decision=NULL, approval_audit=NULL, approval_risky=?, "
+                "approval_expires=? WHERE id=? AND status=?",
+                (WAITING_APPROVAL, action, int(risky), expires, task_id, RUNNING))
+            row = c.execute("SELECT status, approval_id FROM tasks WHERE id=?",
+                            (task_id,)).fetchone()
+        if row is None or row["status"] != WAITING_APPROVAL:
+            raise RuntimeError(f"task {task_id} is not running; cannot ask for approval")
+        return row["approval_id"]
+
+    def decide(self, task_id: int, decision: str, approval_id: int | None, audit: dict) -> bool:
+        """Record the owner's answer with its audit record, in one step.
+
+        False unless that request is open and unanswered, and the record is complete.
+        """
+        if decision not in ("allow", "deny") or not valid_audit(audit):
+            return False
+        with self._conn() as c:
+            return c.execute(
+                "UPDATE tasks SET approval_decision=?, approval_audit=? WHERE id=? AND status=? "
+                "AND approval_decision IS NULL AND approval_expires > ? "
+                "AND approval_id = COALESCE(?, approval_id)",
+                (decision, json.dumps(audit), task_id, WAITING_APPROVAL, time.time(),
+                 approval_id)).rowcount == 1
+
+    def approval_audit(self, task_id: int):
+        """The stored audit record (a dict), or None if there is none or it is unreadable."""
+        with self._conn() as c:
+            row = c.execute("SELECT approval_audit FROM tasks WHERE id=?", (task_id,)).fetchone()
+        try:
+            return json.loads(row["approval_audit"]) if row and row["approval_audit"] else None
+        except ValueError:
+            return None
+
+    def approval_decision(self, task_id: int, number: int) -> str | None:
+        with self._conn() as c:
+            row = c.execute("SELECT approval_decision FROM tasks WHERE id=? AND approval_id=?",
+                            (task_id, number)).fetchone()
+        return row["approval_decision"] if row else None
+
+    def close_approval(self, task_id: int, number: int) -> str | None:
+        """Stop waiting: set the task running again and return the decision, if any."""
+        c = self._conn()
+        try:
+            c.isolation_level = None
+            c.execute("BEGIN IMMEDIATE")  # no answer can slip in between read and update
+            row = c.execute(
+                "SELECT approval_decision FROM tasks WHERE id=? AND approval_id=? AND status=?",
+                (task_id, number, WAITING_APPROVAL)).fetchone()
+            if row is not None:
+                c.execute("UPDATE tasks SET status=? WHERE id=?", (RUNNING, task_id))
+            c.execute("COMMIT")
+            return row["approval_decision"] if row else None
+        finally:
+            c.close()
+
+    def request_stop(self, task_id: int) -> bool:
+        with self._conn() as c:
+            return c.execute(
+                "UPDATE tasks SET stop_requested=1 WHERE id=? AND status IN (?, ?)",
+                (task_id, RUNNING, WAITING_APPROVAL)).rowcount == 1
+
+    def stop_requested(self, task_id: int) -> bool:
+        with self._conn() as c:
+            row = c.execute("SELECT stop_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return bool(row and row["stop_requested"])
 
     def finish(self, task_id: int, status: str, result: str | None) -> None:
         with self._conn() as c:

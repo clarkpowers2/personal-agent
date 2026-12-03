@@ -40,6 +40,12 @@ class Config:
     connectors_file: Path = PROJECT_ROOT / "connectors.toml"
     skills_dir: Path = PROJECT_ROOT / "skills"
     secrets: tuple = ()  # connector credential values, only so redact() can hide them
+    approval_mode: str = "auto_deny"
+    approval_timeout: float = 600  # seconds the console mode waits for a decision
+    console_token: str = ""
+    console_port: int = 8788
+    telegram_token: str = ""  # never printed; redact() hides it
+    state_dir: Path = PROJECT_ROOT / "state"
 
     def __repr__(self) -> str:  # never leak the key through repr/logging
         return (
@@ -51,6 +57,10 @@ class Config:
     def redact(self, text: str) -> str:
         """Replace the API key and any connector credential in text with a masked form."""
         masks = {value: "****" for value in self.secrets if value}
+        if self.console_token:
+            masks[self.console_token] = "****"
+        if self.telegram_token:
+            masks[self.telegram_token] = "****"
         if self.api_key:
             masks[self.api_key] = mask_key(self.api_key)
         for value in sorted(masks, key=len, reverse=True):
@@ -113,6 +123,15 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
         "DESKTOP_ENABLED",
         (from_file["DESKTOP_ENABLED"] or "") if "DESKTOP_ENABLED" in from_file else None)
 
+    # Console settings also come from the .env file only.
+    approval_mode = (from_file.get("APPROVAL_MODE") or "").strip() or "auto_deny"
+    if approval_mode not in ("auto_deny", "console", "telegram"):
+        raise ConfigError('APPROVAL_MODE in .env must be "auto_deny", "console" or '
+                          f'"telegram", got {approval_mode!r}')
+    raw_port = (from_file.get("CONSOLE_PORT") or "").strip() or "8788"
+    if not (raw_port.isascii() and raw_port.isdigit() and 0 < int(raw_port) < 65536):
+        raise ConfigError(f"CONSOLE_PORT in .env must be a port number, got {raw_port!r}")
+
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not key and require_key:
         raise ConfigError(
@@ -144,4 +163,8 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
         display=display,
         desktop_enabled=desktop_enabled,
         desktop_run_as=run_as,
+        approval_mode=approval_mode,
+        console_token=(from_file.get("CONSOLE_TOKEN") or "").strip(),
+        console_port=int(raw_port),
+        telegram_token=(from_file.get("TELEGRAM_BOT_TOKEN") or "").strip(),
     )
