@@ -74,7 +74,7 @@ class Browser:
             self._browser = self._pw.chromium.launch(
                 executable_path=chromium_path,
                 headless=True,
-                args=["--no-sandbox", "--disable-gpu"],
+                args=["--disable-gpu"],
             )
             self._context = self._browser.new_context(viewport=dict(VIEWPORT))
             self._context.route("**/*", self._route)
