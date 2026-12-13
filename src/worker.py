@@ -26,7 +26,7 @@ from .console_approvals import ApprovalWaiter, needs_navigation_check
 from .desktop import Desktop
 from .extensions import Extensions
 from .loop import RunResult, _append_log, run_agent
-from . import personas
+from . import personas, routines
 from .memory import recall
 from .tasks import DESKTOP_DISABLED, DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
 
@@ -272,10 +272,20 @@ def _outcome(approvals: DenyApprovals, stop: StopFlag, result: RunResult | None,
     return FAILED, f"{result.status}: {result.text}"
 
 
+def _check_routines(cfg: Config, store: TaskStore) -> None:
+    """Start due routines as ordinary queued tasks. A failure here never stops the worker."""
+    try:
+        for event in routines.run_due(cfg, store):
+            _say(event.message())
+    except Exception as e:
+        _say(f"routine check failed: {type(e).__name__}")
+
+
 def work(cfg: Config, client, store: TaskStore, stop: StopFlag,
          browser_factory=_launch_browser, desktop_factory=_open_desktop) -> None:
     """Claim and run queued tasks until a stop is requested."""
     while not stop.requested:
+        _check_routines(cfg, store)
         task = store.claim_next_task()
         if task is None:
             deadline = time.monotonic() + IDLE_SECONDS

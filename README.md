@@ -298,6 +298,26 @@ If the text is too long to show in full, only Deny is offered.
 Results are sent when a task finishes (3500 characters at most), with the newest screenshot
 if it is under 5 MB. Only tasks submitted from the chat are reported there.
 
+## Routines
+A routine is a saved task that runs once a day at a set time, kept in the `routines` table of
+`workspace/tasks.db` (10 at most). Times are 24-hour `HH:MM` in the zone `TIMEZONE` (an IANA
+name, default `America/New_York`; set it in `.env` or the environment).
+
+| Telegram | What it does |
+|---|---|
+| `/routine add <name> <HH:MM> <task text>` | Save a routine (name: letters, numbers, `-`, `_`). |
+| `/routine list` | List routines with their numbers. |
+| `/routine on <id>`, `/routine off <id>`, `/routine delete <id>` | Switch on, off, or remove. |
+
+The worker checks for due routines on every poll. A routine starts at most once a day, as an
+ordinary queued task with `origin="routine"`, no persona and no connectors. It follows the
+normal approval gate: nothing is pre-approved, and an unanswered request is denied at the
+timeout. A run more than 15 minutes late, or a day the worker was not running, is skipped and
+logged as `routine skipped: worker was not running`; nothing is caught up. A routine saved or
+switched on after its time has passed starts the next day. Results of routine tasks are not
+sent to the chat; read them with `/tasks` and `/status <id>`. Logs (`logs/routines.jsonl`)
+hold ids only, never names or task text.
+
 ## Memory
 Facts you ask the agent to keep, stored in the `memory` table of `workspace/tasks.db`. Before
 each task (`run` or `worker`) the newest 50 items are added to the model's instructions, so

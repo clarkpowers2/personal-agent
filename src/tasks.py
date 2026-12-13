@@ -288,3 +288,67 @@ class MemoryRows:
 
     def list(self):
         return self._run("SELECT * FROM memory ORDER BY id")[0]
+
+
+ROUTINE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    time_of_day TEXT NOT NULL,
+    task_text TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_date TEXT,
+    created_at TEXT NOT NULL
+)
+"""
+
+
+class RoutineRows:
+    """The routines table in the same database. Rows only: the rules are in routines.py."""
+
+    def __init__(self, workspace_dir: Path):
+        workspace = Path(workspace_dir)
+        workspace.mkdir(parents=True, exist_ok=True)
+        self.path = workspace / "tasks.db"
+        self._run(ROUTINE_SCHEMA)
+
+    def _run(self, sql: str, values=()):
+        """Run one statement and return (rows, new row id, rows changed)."""
+        with closing(sqlite3.connect(self.path, timeout=30)) as c:
+            c.row_factory = sqlite3.Row
+            with c:
+                cur = c.execute(sql, values)
+                return cur.fetchall(), cur.lastrowid, cur.rowcount
+
+    def insert(self, name: str, time_of_day: str, task_text: str, created_at: str,
+               last_run_date: str, limit: int) -> int | None:
+        """Add a row unless `limit` rows exist already (checked in the same statement)."""
+        _, row_id, changed = self._run(
+            "INSERT INTO routines (name, time_of_day, task_text, enabled, last_run_date, "
+            "created_at) SELECT ?, ?, ?, 1, ?, ? WHERE (SELECT COUNT(*) FROM routines) < ?",
+            (name, time_of_day, task_text, last_run_date, created_at, limit))
+        return row_id if changed == 1 else None
+
+    def get(self, routine_id: int):
+        rows = self._run("SELECT * FROM routines WHERE id=?", (routine_id,))[0]
+        return rows[0] if rows else None
+
+    def list(self):
+        return self._run("SELECT * FROM routines ORDER BY id")[0]
+
+    def set_enabled(self, routine_id: int, enabled: bool, last_run_date: str | None) -> bool:
+        if enabled:
+            sql, values = ("UPDATE routines SET enabled=1, last_run_date=? WHERE id=?",
+                           (last_run_date, routine_id))
+        else:
+            sql, values = "UPDATE routines SET enabled=0 WHERE id=?", (routine_id,)
+        return self._run(sql, values)[2] == 1
+
+    def delete(self, routine_id: int) -> bool:
+        return self._run("DELETE FROM routines WHERE id=?", (routine_id,))[2] == 1
+
+    def claim_day(self, routine_id: int, day: str) -> bool:
+        """Mark `day` as handled. True for exactly one caller: a day is never handled twice."""
+        return self._run(
+            "UPDATE routines SET last_run_date=? WHERE id=? AND enabled=1 "
+            "AND IFNULL(last_run_date, '') < ?", (day, routine_id, day))[2] == 1

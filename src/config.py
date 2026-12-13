@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, quote_plus
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -49,6 +50,7 @@ class Config:
     telegram_token: str = ""  # never printed; redact() hides it
     state_dir: Path = PROJECT_ROOT / "state"
     memory: tuple = ()  # (number, text) of saved memory items, only so they can be hidden
+    timezone: str = "America/New_York"  # zone for routine times (TIMEZONE; IANA name)
 
     def __repr__(self) -> str:  # never leak the key through repr/logging
         return (
@@ -169,6 +171,12 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
     if max_steps < 1:
         raise ConfigError("MAX_STEPS must be at least 1")
 
+    zone_name = os.environ.get("TIMEZONE", "").strip() or "America/New_York"
+    try:
+        ZoneInfo(zone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError(f"TIMEZONE must be an IANA zone name, got {zone_name!r}") from None
+
     domains = os.environ.get("ALLOWED_DOMAINS", "").strip() or "example.com"
     apps = os.environ.get("DESKTOP_APPS", "").strip() or "mousepad"
     run_as = (from_file.get("DESKTOP_RUN_AS") or "").strip() or "agentdesk"
@@ -189,4 +197,5 @@ def load_config(env_file: str | os.PathLike | None = None, require_key: bool = T
         console_token=(from_file.get("CONSOLE_TOKEN") or "").strip(),
         console_port=int(raw_port),
         telegram_token=(from_file.get("TELEGRAM_BOT_TOKEN") or "").strip(),
+        timezone=zone_name,
     )

@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -23,6 +24,7 @@ from . import personas
 from .audit import make_audit
 from .config import Config
 from .memory import MemoryRefused, MemoryStore, parse_id
+from .routines import MAX_ROUTINES, RoutineRefused, RoutineStore
 from .tasks import QUEUED, RUNNING, WAITING_APPROVAL, TaskStore
 
 # httpx logs the full request URL (token included) when INFO logging is on.
@@ -56,6 +58,8 @@ HELP = ("/task <text> - run a browser task (a plain message does the same)\n"
         "/memory edit <number> <text> - replace one item\n"
         "/forget <number> - delete one item (asks first)\n"
         "/memory clear - delete everything (asks first)\n"
+        "/routine add <name> <HH:MM> <text> - run a task every day at that time\n"
+        "/routine list | on <id> | off <id> | delete <id>\n"
         "/help - this list")
 
 
@@ -241,6 +245,7 @@ class Bot:
         self._pending: dict[tuple[int, int], dict] = {}
         self._cards: dict[tuple[int, int], int] = {}   # (task, approval) -> card message id
         self.memory = MemoryStore(cfg)
+        self.routines = RoutineStore(cfg)
         self._deletions: dict[str, tuple] = {}  # one-time token -> (item numbers, all?, expires)
 
     # -- incoming ----------------------------------------------------------------
@@ -289,6 +294,8 @@ class Bot:
             self._memory(argument)
         elif command == "/forget":
             self._forget(argument)
+        elif command == "/routine":
+            self._routine(argument)
         elif command in ("/help", "/start"):
             self.reply(HELP)
         else:
@@ -352,6 +359,47 @@ class Bot:
             self.reply(f"Task {task_id} will stop at its next step.")
         else:
             self.reply(f"Task {task_id} is not running.")
+
+    # -- routines ----------------------------------------------------------------------
+    def _routine(self, argument: str) -> None:
+        verb, rest = (argument.split(maxsplit=1) + ["", ""])[:2]
+        verb = verb.lower()
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        if verb == "add":
+            name, at, text = (rest.split(maxsplit=2) + ["", "", ""])[:3]
+            if not name or not at:
+                self.reply("Usage: /routine add <name> <HH:MM> <task text>")
+                return
+            try:
+                routine_id = self.routines.add(name, at, text, now)
+            except RoutineRefused as e:  # the message never repeats the text
+                self.reply(str(e))
+                return
+            self.reply(f"Routine {routine_id} saved: every day at {at} ({self.cfg.timezone}). "
+                       "Each run is an ordinary task, so approvals work as usual.")
+        elif verb == "list" and not rest:
+            rows = self.routines.list()
+            if not rows:
+                self.reply("No routines. Add one with /routine add <name> <HH:MM> <task text>.")
+                return
+            self.reply("\n".join(
+                f"{r['id']} {'on' if r['enabled'] else 'off'} {r['time_of_day']} {r['name']}: "
+                f"{self.cfg.redact(r['task_text'])[:40]}" for r in rows)
+                + f"\nTimes are {self.cfg.timezone}. Limit {MAX_ROUTINES}.")
+        elif verb in ("on", "off", "delete"):
+            routine_id = parse_id(rest)
+            if routine_id is None:
+                self.reply(f"Usage: /routine {verb} <id> (see /routine list)")
+            elif verb == "delete":
+                self.reply(f"Routine {routine_id} deleted." if self.routines.delete(routine_id)
+                           else f"There is no routine {routine_id}.")
+            elif self.routines.set_enabled(routine_id, verb == "on", now):
+                self.reply(f"Routine {routine_id} is {verb}.")
+            else:
+                self.reply(f"There is no routine {routine_id}.")
+        else:
+            self.reply("Usage: /routine add <name> <HH:MM> <text>, /routine list, "
+                       "/routine on|off|delete <id>")
 
     # -- memory ------------------------------------------------------------------------
     def _remember(self, text: str) -> None:
