@@ -19,6 +19,7 @@ from pathlib import Path
 
 import httpx
 
+from . import personas
 from .audit import make_audit
 from .config import Config
 from .memory import MemoryRefused, MemoryStore, parse_id
@@ -46,6 +47,7 @@ BOT_URL_RE = re.compile(r"bot[0-9]+:[A-Za-z0-9_-]{10,}")
 FINAL_EXCLUDED = (QUEUED, RUNNING, WAITING_APPROVAL)
 
 HELP = ("/task <text> - run a browser task (a plain message does the same)\n"
+        "/task as <name>: <text> - same, with a persona for this task only\n"
         "/status <id> - status and last result line\n"
         "/tasks - the last 10 tasks\n"
         "/stop <id> - stop a task at its next step\n"
@@ -274,7 +276,7 @@ class Bot:
             return
         command = command.split("@")[0].lower()
         if command == "/task":
-            self._submit(argument)
+            self._submit_task(argument)
         elif command == "/status":
             self._status(argument)
         elif command == "/tasks":
@@ -299,14 +301,29 @@ class Bot:
         argument = argument.lstrip("#")
         return int(argument) if argument.isascii() and argument.isdigit() else None
 
-    def _submit(self, prompt: str) -> None:
+    def _submit_task(self, argument: str) -> None:
+        parsed = personas.parse_task_as(argument)
+        if parsed is None:
+            self._submit(argument)
+            return
+        name, prompt = parsed
+        try:
+            personas.load(name)  # known name and a usable file, or nothing is queued
+        except Exception:  # PersonaError or anything unexpected: nothing is queued
+            self.reply(personas.unknown_reply() if name not in personas.NAMES
+                       else personas.unavailable_reply(name))
+            return
+        self._submit(prompt, persona=name)
+
+    def _submit(self, prompt: str, persona: str = "") -> None:
         if not prompt:
-            self.reply("Usage: /task <what to do>")
+            self.reply("Usage: /task as <name>: <what to do>" if persona
+                       else "Usage: /task <what to do>")
         elif len(prompt) > 4000:
             self.reply("That is too long (4000 characters at most).")
         else:
             task_id = self.store.create(prompt, status=QUEUED, target="browser",
-                                        connectors=(), origin="telegram")
+                                        connectors=(), origin="telegram", persona=persona)
             self.reply(f"Task {task_id} queued. I will send the result here.")
 
     def _status(self, argument: str) -> None:

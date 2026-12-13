@@ -26,6 +26,7 @@ from .console_approvals import ApprovalWaiter, needs_navigation_check
 from .desktop import Desktop
 from .extensions import Extensions
 from .loop import RunResult, _append_log, run_agent
+from . import personas
 from .memory import recall
 from .tasks import DESKTOP_DISABLED, DONE, FAILED, NEEDS_APPROVAL, REFUSED, TaskStore
 
@@ -173,6 +174,15 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
     log_path = cfg.log_dir / f"{task_id}.jsonl"
     if task["target"] == "desktop" and not cfg.desktop_enabled:
         return _fail_before_start(task_id, cfg, store, log_path, DESKTOP_DISABLED)
+    persona = None
+    if task["persona"]:  # before any approval waiter exists; the name only is logged
+        try:
+            persona = personas.load(task["persona"])
+        except Exception:  # PersonaError or anything unexpected: the persona is unavailable
+            return _fail_before_start(task_id, cfg, store, log_path, "persona unavailable")
+        _append_log(log_path, cfg, {"event": "persona", "name": persona.name,
+                                    "note": "stub persona" if persona.stub else "loaded"})
+
     def owner_stop() -> bool:
         return store.stop_requested(task_id)
 
@@ -202,6 +212,8 @@ def run_queued_task(task, cfg: Config, client, store: TaskStore, stop: StopFlag,
         waiter.cfg = cfg  # also masks this task's connector credentials
     backend = result = error = None
     try:
+        if persona is not None:
+            client = persona.wrap_client(client)
         client = extensions.wrap_client(memory.wrap_client(client))
         if task["target"] == "desktop":
             backend = desktop_factory(cfg, approvals)

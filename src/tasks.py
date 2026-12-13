@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     tg_shot TEXT NOT NULL DEFAULT '',
     tg_approval INTEGER NOT NULL DEFAULT 0,
     approval_risky INTEGER NOT NULL DEFAULT 0,
-    approval_audit TEXT
+    approval_audit TEXT,
+    persona TEXT NOT NULL DEFAULT ''
 )
 """
 # Columns added since the first release: name -> definition.
@@ -60,6 +61,7 @@ ADDED_COLUMNS = {
     "tg_approval": "INTEGER NOT NULL DEFAULT 0",   # last approval whose card was sent
     "approval_risky": "INTEGER NOT NULL DEFAULT 0",  # 1: needs a second confirmation tap
     "approval_audit": "TEXT",                      # JSON record of who decided, and how
+    "persona": "TEXT NOT NULL DEFAULT ''",         # persona name for this task only, or ""
 }
 
 
@@ -94,15 +96,15 @@ class TaskStore:
                         raise
 
     def create(self, prompt: str, status: str = RUNNING, target: str | None = None,
-               connectors=None, origin: str = "") -> int:
+               connectors=None, origin: str = "", persona: str = "") -> int:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._conn() as c:
             cur = c.execute(
                 "INSERT INTO tasks (created_at, status, prompt, result, target, connectors, "
-                "origin) VALUES (?, ?, ?, NULL, ?, ?, ?)",
+                "origin, persona) VALUES (?, ?, ?, NULL, ?, ?, ?, ?)",
                 (now, status, prompt, target or self.default_target,
                  json.dumps(list(self.default_connectors if connectors is None else connectors)),
-                 origin),
+                 origin, persona),
             )
             return cur.lastrowid
 
