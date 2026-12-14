@@ -17,20 +17,40 @@ REAL = "Prefer short, direct answers."
 
 @pytest.fixture
 def pdir(tmp_path):
-    d = tmp_path / "personas"
+    """A copy of the repo personas folder with every file overwritten by a stub."""
+    d = tmp_path / "stubs"
     shutil.copytree(personas.PERSONAS_DIR, d)
+    for name in (*personas.NAMES, "_protocol"):
+        (d / f"{name}.md").write_text(
+            f"---\nname: {name}\ndescription: stub\n---\n{personas.STUB_BODY}\n")
     return d
 
 
-def test_repo_files_are_stubs_with_frontmatter():
+@pytest.fixture
+def stubs(pdir, monkeypatch):
+    """Make the stub copy the folder that load() reads by default."""
+    monkeypatch.setattr(personas, "PERSONAS_DIR", pdir)
+    return pdir
+
+
+@pytest.mark.parametrize("name", personas.NAMES)
+def test_each_real_persona_loads_with_the_protocol_first(name):
+    protocol = personas._read(personas.PERSONAS_DIR, personas.PROTOCOL_FILE)
+    p = personas.load(name)
+    assert p.stub is False
+    assert p.text
+    assert p.text.startswith(protocol)
+
+
+def test_repo_files_are_stubs_with_frontmatter(pdir):
     for name in (*personas.NAMES, "_protocol"):
-        text = (personas.PERSONAS_DIR / f"{name}.md").read_text()
+        text = (pdir / f"{name}.md").read_text()
         assert text.startswith(f"---\nname: {name}\ndescription: ")
         assert text.endswith(f"---\n{personas.STUB_BODY}\n")
 
 
 @pytest.mark.parametrize("name", personas.NAMES)
-def test_a_stub_persona_adds_no_instructions(name, caplog):
+def test_a_stub_persona_adds_no_instructions(name, caplog, stubs):
     with caplog.at_level("INFO"):
         p = personas.load(name)
     assert p.stub and p.text == ""
@@ -173,7 +193,7 @@ def run_persona(tmp_path, name, responses, monkeypatch, text=None, log_name=True
 
 
 @pytest.mark.parametrize("name", personas.NAMES)
-def test_stub_persona_leaves_the_system_prompt_unchanged(tmp_path, monkeypatch, name):
+def test_stub_persona_leaves_the_system_prompt_unchanged(tmp_path, monkeypatch, name, stubs):
     from src.loop import SYSTEM_PROMPT
     task, client, _, log = run_persona(tmp_path, name, [say("ok")], monkeypatch)
     assert task["status"] == "done" and client.systems == [SYSTEM_PROMPT]
@@ -310,7 +330,7 @@ def drive(tmp_path, monkeypatch, mode, action, persona):
 @pytest.mark.parametrize("action", ACTIONS)
 @pytest.mark.parametrize("mode", MODES)
 def test_a_stub_persona_gives_the_same_approval_result_as_no_persona(
-        tmp_path, monkeypatch, mode, action):
+        tmp_path, monkeypatch, mode, action, stubs):
     base = drive(tmp_path / "a", monkeypatch, mode, action, "none")
     stub = drive(tmp_path / "b", monkeypatch, mode, action, "stub")
     assert base.status == "needs_approval"                  # the action was denied, not run
