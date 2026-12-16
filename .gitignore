@@ -8,3 +8,4 @@ state/
 logs/
 __pycache__/
 .pytest_cache/
+.dev.vars
