@@ -21,7 +21,6 @@ Each project is added one at a time. A project is not reachable until its entry 
 ## What needs the owner's yes, shown as an exact command first
 - Every commit, with its message and identity.
 - Pushing a branch when the project's entry says branch builds are on.
-- Merging any pull request.
 - Any deploy, publish, or Cloudflare build trigger.
 - Any change to the default branch.
 - Any change to billing, payments, or Stripe settings or keys.
@@ -29,6 +28,7 @@ Each project is added one at a time. A project is not reachable until its entry 
 - Any sign-in, sending of messages or email, spending money, or deleting data.
 
 ## Never
+- Merge any pull request. The owner merges on GitHub only.
 - Commit or print a secret, token, or `.env` value.
 - Run install scripts from untrusted packages without review.
 - Change a project's access rules or this file without the owner's yes.
